@@ -697,6 +697,62 @@ def apply_smart_hip_underfill(parts: dict[str, Image.Image]) -> None:
     parts["LowerBody"] = lb_im
 
 
+def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
+    """Extend upper/lower limb joint faces across elbow & knee gaps to eliminate visible seams."""
+    pairs = [
+        ("ArmF", "HandF"),
+        ("ArmB", "HandB"),
+        ("LegF", "LowerLegF"),
+        ("LegB", "LowerLegB"),
+    ]
+    for upper_k, lower_k in pairs:
+        # 1. Extend bottom of upper limb (Arm / Leg)
+        u_im = parts[upper_k]
+        uw, uh = u_im.size
+        u_pad = max(2, round(uh * 0.08))
+        u_new = Image.new("RGBA", (uw, uh + u_pad), (0, 0, 0, 0))
+        u_new.paste(u_im, (0, 0))
+        upix = u_new.load()
+        scan_lim = max(3, int(uh * 0.18))
+        for x in range(uw):
+            lowest_y = -1
+            for y in range(uh - 1, -1, -1):
+                if upix[x, y][3] > 80:
+                    lowest_y = y
+                    break
+            if lowest_y >= uh - scan_lim:
+                sample_y = max(0, lowest_y - 1) if upix[x, max(0, lowest_y - 1)][3] > 180 else lowest_y
+                col = upix[x, sample_y]
+                for y in range(lowest_y, uh + u_pad):
+                    upix[x, y] = (col[0], col[1], col[2], 255)
+        parts[upper_k] = u_new
+
+        # 2. Extend top of lower limb (Hand / LowerLeg)
+        l_im = parts[lower_k]
+        lw, lh = l_im.size
+        l_pad = max(2, round(lh * 0.08))
+        l_new = Image.new("RGBA", (lw, lh + l_pad), (0, 0, 0, 0))
+        l_new.paste(l_im, (0, l_pad))
+        lpix = l_new.load()
+        scan_lim_l = max(3, int(lh * 0.18))
+        for x in range(lw):
+            highest_y = -1
+            for y in range(l_pad, lh + l_pad):
+                if lpix[x, y][3] > 80:
+                    highest_y = y
+                    break
+            if 0 <= highest_y <= l_pad + scan_lim_l:
+                sample_y = (
+                    min(lh + l_pad - 1, highest_y + 1)
+                    if lpix[x, min(lh + l_pad - 1, highest_y + 1)][3] > 180
+                    else highest_y
+                )
+                col = lpix[x, sample_y]
+                for y in range(0, highest_y + 1):
+                    lpix[x, y] = (col[0], col[1], col[2], 255)
+        parts[lower_k] = l_new
+
+
 # --- Flesh & Bone Anatomy Generator ---
 
 def generate_anatomy_layers(
@@ -797,11 +853,11 @@ def _draw_figure_on_canvas(
     y_mb = y_ub + s["UpperBody"].height
     y_lb = y_mb + s["MiddleBody"].height
     y_leg = y_lb + s["LowerBody"].height - max(1, int(s["LowerBody"].height * 0.08))
-    y_lleg = y_leg + s["LegF"].height
-    y_foot = y_lleg + s["LowerLegF"].height
+    y_lleg = y_leg + s["LegF"].height - max(1, int(s["LegF"].height * 0.12))
+    y_foot = y_lleg + s["LowerLegF"].height - max(1, int(s["FootF"].height * 0.10))
 
     y_arm = y_ub + int(s["UpperBody"].height * 0.12)
-    y_hand = y_arm + s["ArmF"].height
+    y_hand = y_arm + s["ArmF"].height - max(1, int(s["ArmF"].height * 0.12))
 
     arm_dx = max(4, int(s["UpperBody"].width * 0.42))
     leg_dx = max(1, int(s["LegF"].width * 0.12))
@@ -991,7 +1047,7 @@ def convert_image_bytes(
     *,
     name: str = "Custom Character",
     mode: str = "auto",
-    res_mode: str = "melon",
+    res_mode: str = "hd",
     bg_hint: str = "auto",
     tolerance: int = 28,
     blood_color: tuple[float, float, float, float] = (0.85, 0.12, 0.12, 1.0),
@@ -1074,6 +1130,7 @@ def convert_image_bytes(
         apply_seamless_neck_bridge(final_parts)
     if hip_fill:
         apply_smart_hip_underfill(final_parts)
+    apply_limb_joint_bridge(final_parts)
 
     flesh_parts, bone_parts = generate_anatomy_layers(final_parts)
     icon_bytes = generate_mod_icon(final_parts["Head"])
@@ -1149,12 +1206,12 @@ def build_v2_template_bytes(labeled: bool = False) -> bytes:
     draw.ellipse((136, 122, 150, 134), fill=c_eye)
     _rounded((86, 182, 132, 224), 6, c_skin)
 
-    # Column 2: LEFT ARM
-    _rounded((248, 68, 294, 232), 12, c_fill)
-    draw.rounded_rectangle((250, 70, 292, 102), radius=8, fill=c_accent)
-    _rounded((248, 258, 294, 428), 12, c_fill)
-    draw.rounded_rectangle((250, 360, 292, 426), radius=8, fill=c_accent)
-    _rounded((288, 386, 304, 412), 5, c_accent)
+    # Column 2: LEFT ARM (V2.2 balanced arm width)
+    _rounded((238, 68, 304, 232), 14, c_fill)
+    draw.rounded_rectangle((240, 70, 302, 104), radius=10, fill=c_accent)
+    _rounded((238, 258, 304, 428), 14, c_fill)
+    draw.rounded_rectangle((240, 356, 302, 426), radius=10, fill=c_accent)
+    _rounded((296, 384, 314, 412), 6, c_accent)
 
     # Column 3: TORSO (Side profile facing RIGHT)
     torso_poly = [
@@ -1176,12 +1233,12 @@ def build_v2_template_bytes(labeled: bool = False) -> bytes:
     draw.polygon([(396, 260), (496, 260), (498, 282), (395, 282)], fill=c_accent)
     draw.line(torso_poly + [torso_poly[0]], fill=c_line, width=2)
 
-    # Column 4: RIGHT ARM
-    _rounded((588, 68, 634, 232), 12, c_fill)
-    draw.rounded_rectangle((590, 70, 632, 102), radius=8, fill=c_accent)
-    _rounded((588, 258, 634, 428), 12, c_fill)
-    draw.rounded_rectangle((590, 360, 632, 426), radius=8, fill=c_accent)
-    _rounded((628, 386, 644, 412), 5, c_accent)
+    # Column 4: RIGHT ARM (V2.2 balanced arm width)
+    _rounded((578, 68, 644, 232), 14, c_fill)
+    draw.rounded_rectangle((580, 70, 642, 104), radius=10, fill=c_accent)
+    _rounded((578, 258, 644, 428), 14, c_fill)
+    draw.rounded_rectangle((580, 356, 642, 426), radius=10, fill=c_accent)
+    _rounded((636, 384, 654, 412), 6, c_accent)
 
     # Column 5 & 6: LEFT & RIGHT LEGS
     for lx in (720, 864):

@@ -48,12 +48,12 @@ def _cached_template_png(version: str, labeled: bool) -> bytes:
 
 @router.get("/template")
 def get_skin_template(
-    version: str = Query(default="v3"),
+    version: str = Query(default="v2"),
     type: str = Query(default="clean"),
     download: bool = Query(default=False),
 ):
-    """Return the V3 (official Melon chunky pixel) or V2 (gray silhouette) 1024x576 AI template PNG."""
-    ver = "v2" if (version or "").strip().lower() == "v2" else "v3"
+    """Return the V2.2 (balanced side-profile silhouette) or V3 (Melon chunky pixel) 1024x576 AI template PNG."""
+    ver = "v3" if (version or "").strip().lower() == "v3" else "v2"
     labeled = (type or "").strip().lower() == "labeled"
     data = _cached_template_png(ver, labeled)
     headers = {"Cache-Control": "public, max-age=86400"}
@@ -71,7 +71,7 @@ async def convert_skin(
     file: UploadFile = File(...),
     name: str = Form(default="Custom Character"),
     mode: str = Form(default="auto"),
-    res_mode: str = Form(default="melon"),
+    res_mode: str = Form(default="hd"),
     bg_hint: str = Form(default="auto"),
     tolerance: int = Form(default=28),
     blood_color: str = Form(default="red"),
@@ -93,9 +93,9 @@ async def convert_skin(
     if seg_mode not in {"auto", "sheet", "standing"}:
         seg_mode = "auto"
 
-    res_preset = res_mode.strip().lower() if res_mode else "melon"
-    if res_preset not in {"melon", "hd", "std", "native"}:
-        res_preset = "melon"
+    res_preset = res_mode.strip().lower() if res_mode else "hd"
+    if res_preset not in {"hd", "melon", "std", "native"}:
+        res_preset = "hd"
 
     tol = max(0, min(100, int(tolerance)))
     w_scale = max(0.5, min(2.0, float(width_scale)))
@@ -156,7 +156,7 @@ async def generate_skin_file(
     file: UploadFile = File(...),
     name: str = Form(default="Custom Character"),
     mode: str = Form(default="auto"),
-    res_mode: str = Form(default="melon"),
+    res_mode: str = Form(default="hd"),
     bg_hint: str = Form(default="auto"),
     tolerance: int = Form(default=28),
     blood_color: str = Form(default="red"),
@@ -178,9 +178,9 @@ async def generate_skin_file(
     if seg_mode not in {"auto", "sheet", "standing"}:
         seg_mode = "auto"
 
-    res_preset = res_mode.strip().lower() if res_mode else "melon"
-    if res_preset not in {"melon", "hd", "std", "native"}:
-        res_preset = "melon"
+    res_preset = res_mode.strip().lower() if res_mode else "hd"
+    if res_preset not in {"hd", "melon", "std", "native"}:
+        res_preset = "hd"
 
     tol = max(0, min(100, int(tolerance)))
     w_scale = max(0.5, min(2.0, float(width_scale)))

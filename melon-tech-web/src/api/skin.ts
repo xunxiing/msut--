@@ -66,7 +66,7 @@ export async function convertImageToSkin(
 export function getSkinTemplateUrl(
   type: 'clean' | 'labeled' = 'clean',
   download = false,
-  version: 'v3' | 'v2' = 'v3'
+  version: 'v2' | 'v3' = 'v2'
 ): string {
   const qs = new URLSearchParams({ version, type })
   if (download) qs.set('download', '1')

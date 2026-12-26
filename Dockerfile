@@ -28,6 +28,8 @@ RUN apk add --no-cache \
     curl \
     sqlite \
     su-exec \
+    libjpeg-turbo \
+    zlib \
     && rm -rf /var/cache/apk/*
 
 # Non-root user
@@ -42,7 +44,7 @@ COPY server /app/server
 
 # Install Python deps (with build deps for native wheels), then clean up
 RUN echo "=== apk update ===" && apk update \
-    && echo "=== install build deps ===" && apk add --no-cache --virtual .build-deps build-base python3-dev libffi-dev musl-dev \
+    && echo "=== install build deps ===" && apk add --no-cache --virtual .build-deps build-base python3-dev libffi-dev musl-dev jpeg-dev zlib-dev \
     && echo "=== upgrade pip ===" && python3 -m pip install --no-cache-dir --upgrade pip --break-system-packages \
     && echo "=== install Python deps ===" && pip3 install --no-cache-dir -r /app/server/requirements.txt --break-system-packages \
     && echo "=== cleanup build deps ===" && apk del .build-deps && rm -rf /var/cache/apk/* && echo "=== done ==="

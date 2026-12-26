@@ -23,6 +23,10 @@ Scope: This AGENTS.md applies to the entire repository.
 
 Additional tool routes (non-breaking additions):
 - DSL generator (anonymous): `POST /api/melsave/generate` with JSON `{ dsl: string }` returns a `.melsave` file stream with UTF-8 filename header.
+- Image-to-Melmod skin generator (anonymous, `server/skin_api.py` + `server/img2melmod_core.py`, Pillow-only):
+  - `POST /api/skin/convert` with multipart `file` + options → returns JSON with `melmodBase64`, `filename`, `size`, `detectedMode`, `detectedColumns`, `iconPng`, `previewPng`, `anatomyPng`, and `parts` (14 sliced PNGs).
+  - `POST /api/skin/generate` with multipart `file` + options → returns raw `.melmod` binary stream with UTF-8 filename* header.
+  - `GET /api/skin/template?type=clean|labeled&download=0|1` → returns the V2 1024×576 side-profile silhouette AI template PNG.
 - Auth refresh (cookie-based):
   - `POST /api/auth/refresh` → refreshes access cookie using `refresh_token`, returns `{ user }` or `{ error }`.
 - User profile settings (authenticated):

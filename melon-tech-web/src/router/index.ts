@@ -36,6 +36,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/external', name: 'external-resource', meta: { title: '站外资源' }, component: () => import('../views/ExternalResourceDetail.vue') },
   { path: '/upload', name: 'upload', meta: { title: '上传作品', requiresAuth: true }, component: () => import('../views/Upload.vue') },
   { path: '/dsl', name: 'dsl-tool', meta: { title: 'DSL 芯片代码生成器' }, component: () => import('../views/DSLTool.vue') },
+  { path: '/skin', name: 'skin-generator', meta: { title: '甜瓜人皮肤生成器' }, component: () => import('../views/SkinGenerator.vue') },
   { path: '/watermark', name: 'watermark', meta: { title: '防盗水印检测' }, component: () => import('../views/Watermark.vue') },
   { path: '/share/:slug', name: 'resource-detail', meta: { title: '模组详情' }, component: () => import('../views/ResourceDetail.vue') },
   { path: '/creator/:username', name: 'creator-stats', meta: { title: '创作者主页' }, component: () => import('../views/CreatorStats.vue') },

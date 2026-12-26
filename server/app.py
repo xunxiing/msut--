@@ -51,6 +51,7 @@ from .comments import router as comments_router
 from .notifications_api import router as notifications_router
 from .lua_sandbox import router as lua_router
 from .admin_api import router as admin_router
+from .skin_api import router as skin_router
 
 
 app = FastAPI()
@@ -112,6 +113,7 @@ app.include_router(comments_router)
 app.include_router(notifications_router)
 app.include_router(lua_router)
 app.include_router(admin_router)
+app.include_router(skin_router)
 
 
 @app.get("/api/private/ping")
@@ -146,6 +148,7 @@ def get_sitemap_xml():
         {"loc": f"{base_url}/tutorials", "changefreq": "weekly", "priority": "0.8"},
         {"loc": f"{base_url}/tutorials/library", "changefreq": "weekly", "priority": "0.8"},
         {"loc": f"{base_url}/dsl", "changefreq": "monthly", "priority": "0.7"},
+        {"loc": f"{base_url}/skin", "changefreq": "monthly", "priority": "0.8"},
         {"loc": f"{base_url}/watermark", "changefreq": "monthly", "priority": "0.7"},
         {"loc": f"{base_url}/about", "changefreq": "monthly", "priority": "0.5"},
     ]

@@ -1,0 +1,1353 @@
+"""img2melmod_core: AI / Sprite Image -> Melon Playground Living Mod (.melmod) Converter.
+
+Pure Pillow implementation for in-memory conversion:
+- Auto layout detection: 6/5/4-column disassembled sprite sheets & single standing figures
+- Exterior BFS flood-fill background removal (preserves dark & light clothing interiors)
+- Pure-white halo cleanup & binary alpha edge sharpening for Unity pixel shaders
+- Shared horizontal torso coordinate frame (seamless chest/waist/hem alignment)
+- Color-agnostic neck/collar seam bridging & split-hem lower-body underfill
+- Procedural Flesh (secondTextures) & Bone (thirdTextures) anatomy layers
+- 37x32 mod card icon & hand weapon grab points (ScriptsData)
+- Standalone Pillow assembled & 3-layer anatomy preview rendering
+- V2 1024x576 side-profile silhouette template generator
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import uuid
+from collections import Counter, deque
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+
+# --- Melon Playground Living Character Constants ---
+
+LIVING_PART_NAMES: list[str] = [
+    "Head",
+    "UpperBody",
+    "MiddleBody",
+    "LowerBody",
+    "LegF",
+    "LowerLegF",
+    "FootF",
+    "LegB",
+    "LowerLegB",
+    "FootB",
+    "ArmF",
+    "HandF",
+    "ArmB",
+    "HandB",
+]
+
+PART_LABELS_ZH: dict[str, str] = {
+    "Head": "头部",
+    "UpperBody": "上躯干",
+    "MiddleBody": "中躯干",
+    "LowerBody": "下躯干",
+    "LegF": "前大腿",
+    "LowerLegF": "前小腿",
+    "FootF": "前脚",
+    "LegB": "后大腿",
+    "LowerLegB": "后小腿",
+    "FootB": "后脚",
+    "ArmF": "前上臂",
+    "HandF": "前手臂",
+    "ArmB": "后上臂",
+    "HandB": "后手臂",
+}
+
+TARGET_PHYS_HEIGHTS: dict[str, float] = {
+    "Head": 0.185,
+    "UpperBody": 0.215,
+    "MiddleBody": 0.215,
+    "LowerBody": 0.190,
+    "LegF": 0.265,
+    "LowerLegF": 0.265,
+    "FootF": 0.075,
+    "LegB": 0.265,
+    "LowerLegB": 0.265,
+    "FootB": 0.075,
+    "ArmF": 0.265,
+    "HandF": 0.265,
+    "ArmB": 0.265,
+    "HandB": 0.265,
+}
+
+STD_DIMS: dict[str, tuple[int, int]] = {
+    "Head": (19, 19),
+    "UpperBody": (20, 21),
+    "MiddleBody": (20, 21),
+    "LowerBody": (20, 19),
+    "LegF": (5, 15),
+    "LowerLegF": (5, 15),
+    "FootF": (8, 4),
+    "LegB": (5, 15),
+    "LowerLegB": (5, 15),
+    "FootB": (8, 4),
+    "ArmF": (4, 15),
+    "HandF": (5, 15),
+    "ArmB": (4, 15),
+    "HandB": (5, 15),
+}
+
+# Sweet-spot Melon Playground pixel style (~1.3x vanilla: chunky retro pixels)
+MELON_DIMS: dict[str, tuple[int, int]] = {
+    "Head": (24, 24),
+    "UpperBody": (26, 27),
+    "MiddleBody": (26, 27),
+    "LowerBody": (26, 24),
+    "LegF": (7, 19),
+    "LowerLegF": (6, 19),
+    "FootF": (11, 6),
+    "LegB": (7, 19),
+    "LowerLegB": (6, 19),
+    "FootB": (11, 6),
+    "ArmF": (6, 19),
+    "HandF": (7, 19),
+    "ArmB": (6, 19),
+    "HandB": (7, 19),
+}
+
+HD_DIMS: dict[str, tuple[int, int]] = {
+    "Head": (56, 56),
+    "UpperBody": (60, 64),
+    "MiddleBody": (60, 64),
+    "LowerBody": (60, 57),
+    "LegF": (16, 45),
+    "LowerLegF": (14, 45),
+    "FootF": (24, 13),
+    "LegB": (16, 45),
+    "LowerLegB": (14, 45),
+    "FootB": (24, 13),
+    "ArmF": (13, 45),
+    "HandF": (15, 45),
+    "ArmB": (13, 45),
+    "HandB": (15, 45),
+}
+
+BLOOD_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    "red": (0.85, 0.12, 0.12, 1.0),
+    "green": (0.35, 0.80, 0.22, 1.0),
+    "blue": (0.18, 0.55, 0.95, 1.0),
+    "gold": (0.95, 0.78, 0.25, 1.0),
+    "purple": (0.62, 0.22, 0.85, 1.0),
+    "black": (0.10, 0.10, 0.12, 1.0),
+    "white": (0.94, 0.94, 0.96, 1.0),
+}
+
+MAX_PROCESS_DIM = 2048
+
+
+# --- A-P Nibble Hex Codec ---
+
+def encode_ap_hex(raw: bytes) -> str:
+    """Encode bytes into Melon Playground uppercase A-P nibbles ('A'..'P' = 0..15)."""
+    if not raw:
+        return ""
+    out = bytearray(len(raw) * 2)
+    for i, b in enumerate(raw):
+        out[i * 2] = 65 + ((b >> 4) & 0x0F)
+        out[i * 2 + 1] = 65 + (b & 0x0F)
+    return out.decode("ascii")
+
+
+def decode_ap_hex(s: str) -> bytes:
+    """Decode Melon Playground uppercase A-P nibbles into bytes."""
+    if not s:
+        return b""
+    data = s.encode("ascii")
+    n = len(data)
+    if n % 2 != 0:
+        data = data[: n - 1]
+        n -= 1
+    return bytes(((data[i] - 65) << 4) | (data[i + 1] - 65) for i in range(0, n, 2))
+
+
+def parse_color(c_str: str) -> tuple[float, float, float, float]:
+    """Parse blood color from preset name, #RRGGBB, or r,g,b[,a] floats."""
+    s = (c_str or "").strip().lower()
+    if s in BLOOD_PRESETS:
+        return BLOOD_PRESETS[s]
+    if s.startswith("#"):
+        h = s.lstrip("#")
+        if len(h) == 6:
+            return (
+                int(h[0:2], 16) / 255.0,
+                int(h[2:4], 16) / 255.0,
+                int(h[4:6], 16) / 255.0,
+                1.0,
+            )
+        if len(h) == 8:
+            return (
+                int(h[0:2], 16) / 255.0,
+                int(h[2:4], 16) / 255.0,
+                int(h[4:6], 16) / 255.0,
+                int(h[6:8], 16) / 255.0,
+            )
+    try:
+        vals = [float(x.strip()) for x in s.split(",")]
+        if len(vals) == 3:
+            return (vals[0], vals[1], vals[2], 1.0)
+        if len(vals) == 4:
+            return (vals[0], vals[1], vals[2], vals[3])
+    except Exception:
+        pass
+    return BLOOD_PRESETS["red"]
+
+
+def _png_bytes(im: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# --- General Image Utilities & Background Removal ---
+
+def remove_background(
+    im: Image.Image,
+    *,
+    bg_hint: str = "auto",
+    tolerance: int = 28,
+    border_trim: int = 2,
+) -> Image.Image:
+    """Remove solid background using exterior BFS flood-fill.
+
+    Flood-filling strictly from image borders protects dark or white clothing
+    inside the character silhouette from being hollowed out.
+    """
+    if im.mode == "RGBA" and bg_hint == "auto":
+        alpha_min, _ = im.getchannel("A").getextrema()
+        if alpha_min < 30:
+            return im
+
+    im = im.convert("RGBA")
+    w, h = im.size
+    out = im.copy()
+    pix = out.load()
+
+    inset = min(max(border_trim, 1), max(1, min(w, h) // 20))
+
+    if bg_hint == "black":
+        target_bg = (0, 0, 0)
+        is_dark, is_bright = True, False
+    elif bg_hint == "white":
+        target_bg = (255, 255, 255)
+        is_dark, is_bright = False, True
+    elif bg_hint == "green":
+        target_bg = (0, 255, 0)
+        is_dark, is_bright = False, False
+    elif bg_hint.startswith("#") and len(bg_hint.lstrip("#")) == 6:
+        c_hex = bg_hint.lstrip("#")
+        target_bg = (
+            int(c_hex[0:2], 16),
+            int(c_hex[2:4], 16),
+            int(c_hex[4:6], 16),
+        )
+        is_dark = max(target_bg) <= 35
+        is_bright = min(target_bg) >= 220
+    else:
+        border_pix: list[tuple[int, int, int]] = []
+        step_x = max(1, w // 80)
+        step_y = max(1, h // 80)
+        for bx in range(inset, w - inset, step_x):
+            border_pix.append(pix[bx, inset][:3])
+            border_pix.append(pix[bx, h - 1 - inset][:3])
+        for by in range(inset, h - inset, step_y):
+            border_pix.append(pix[inset, by][:3])
+            border_pix.append(pix[w - 1 - inset, by][:3])
+
+        q_colors = [tuple((c // 8) * 8 for c in p) for p in border_pix]
+        target_bg = Counter(q_colors).most_common(1)[0][0]
+        is_dark = max(target_bg) <= 35
+        is_bright = min(target_bg) >= 220
+
+    br, bg, bb = target_bg
+    tol_sq = tolerance * tolerance * 3
+
+    if border_trim > 0 and w > border_trim * 4 and h > border_trim * 4:
+        for y in range(h):
+            for x in range(border_trim):
+                pix[x, y] = (br, bg, bb, 255)
+            for x in range(w - border_trim, w):
+                pix[x, y] = (br, bg, bb, 255)
+        for x in range(w):
+            for y in range(border_trim):
+                pix[x, y] = (br, bg, bb, 255)
+            for y in range(h - border_trim, h):
+                pix[x, y] = (br, bg, bb, 255)
+
+    bright_thresh = 247 if (is_bright and min(br, bg, bb) >= 245) else (255 - tolerance)
+
+    def _is_bg(r: int, g: int, b: int, a: int) -> bool:
+        if a == 0:
+            return True
+        if is_dark:
+            return max(r, g, b) <= tolerance
+        if is_bright:
+            return min(r, g, b) >= bright_thresh
+        return (r - br) ** 2 + (g - bg) ** 2 + (b - bb) ** 2 <= tol_sq
+
+    visited = [[False] * w for _ in range(h)]
+    queue: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        queue.append((x, 0))
+        queue.append((x, h - 1))
+    for y in range(h):
+        queue.append((0, y))
+        queue.append((w - 1, y))
+
+    while queue:
+        x, y = queue.popleft()
+        if visited[y][x]:
+            continue
+        visited[y][x] = True
+
+        r, g, b, a = pix[x, y]
+        if _is_bg(r, g, b, a):
+            pix[x, y] = (0, 0, 0, 0)
+            for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if 0 <= nx < w and 0 <= ny < h and not visited[ny][nx]:
+                    nr, ng, nb, na = pix[nx, ny]
+                    if _is_bg(nr, ng, nb, na):
+                        queue.append((nx, ny))
+
+    # 1-pass neutral JPEG halo cleaner on bright backgrounds
+    if is_bright:
+        to_clear: list[tuple[int, int]] = []
+        for y in range(1, h - 1):
+            for x in range(1, w - 1):
+                r, g, b, a = pix[x, y]
+                if a == 0:
+                    continue
+                if (
+                    pix[x - 1, y][3] == 0
+                    or pix[x + 1, y][3] == 0
+                    or pix[x, y - 1][3] == 0
+                    or pix[x, y + 1][3] == 0
+                ):
+                    if min(r, g, b) >= 215 and (max(r, g, b) - min(r, g, b)) <= 15:
+                        to_clear.append((x, y))
+        for cx, cy in to_clear:
+            pix[cx, cy] = (0, 0, 0, 0)
+
+    return out
+
+
+def _solid_bbox(im: Image.Image, alpha_thresh: int = 80) -> tuple[int, int, int, int] | None:
+    alpha = im.getchannel("A").point(lambda a: 255 if a >= alpha_thresh else 0)
+    return alpha.getbbox()
+
+
+def binarize_alpha(im: Image.Image, cutoff: int = 128) -> Image.Image:
+    """Convert semi-transparent resized edges into crisp 0/255 alpha for Unity pixel shaders."""
+    out = im.copy()
+    pix = out.load()
+    for y in range(out.height):
+        for x in range(out.width):
+            r, g, b, a = pix[x, y]
+            if a < cutoff:
+                pix[x, y] = (0, 0, 0, 0)
+            else:
+                pix[x, y] = (r, g, b, 255)
+    return out
+
+
+def sample_median_color(
+    im: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    *,
+    percentile: float = 0.5,
+    fallback: tuple[int, int, int, int] = (128, 128, 128, 255),
+) -> tuple[int, int, int, int]:
+    """Sample a representative opaque color from a region."""
+    pix = im.load()
+    samples: list[tuple[int, int, int]] = []
+    for y in range(max(0, y0), min(im.height, y1)):
+        for x in range(max(0, x0), min(im.width, x1)):
+            r, g, b, a = pix[x, y]
+            if a > 180:
+                samples.append((r, g, b))
+    if not samples:
+        return fallback
+    samples.sort(key=lambda c: c[0] + c[1] + c[2])
+    idx = min(len(samples) - 1, max(0, int(len(samples) * percentile)))
+    r, g, b = samples[idx]
+    return (r, g, b, 255)
+
+
+# --- Resolution-Independent Column & Joint Segmentation ---
+
+def _detect_horizontal_spans(clean_im: Image.Image, eval_ratio: float = 0.75) -> list[tuple[int, int]]:
+    """Detect separated vertical part columns using resolution-proportional thresholds."""
+    w, h = clean_im.size
+    pix = clean_im.load()
+    eval_h = max(1, int(h * eval_ratio))
+
+    proj_thresh = max(2, int(h * 0.006))
+    merge_gap = max(4, int(w * 0.015))
+    min_col_w = max(4, int(w * 0.012))
+
+    proj = [sum(1 for y in range(eval_h) if pix[x, y][3] > 20) for x in range(w)]
+    raw_spans: list[tuple[int, int]] = []
+    in_span = False
+    start_x = 0
+    for x in range(w):
+        if proj[x] > proj_thresh and not in_span:
+            in_span = True
+            start_x = x
+        elif proj[x] <= proj_thresh and in_span:
+            in_span = False
+            raw_spans.append((start_x, x))
+    if in_span:
+        raw_spans.append((start_x, w))
+
+    merged: list[tuple[int, int]] = []
+    for s0, s1 in raw_spans:
+        if merged and (s0 - merged[-1][1]) <= merge_gap:
+            merged[-1] = (merged[-1][0], s1)
+        else:
+            merged.append((s0, s1))
+
+    return [(s0, s1) for (s0, s1) in merged if (s1 - s0) >= min_col_w]
+
+
+def _detect_vertical_blocks(crop_im: Image.Image) -> list[tuple[int, int]]:
+    """Detect vertically separated sub-parts (e.g. upper/lower limb across joint gap)."""
+    cw, ch = crop_im.size
+    pix = crop_im.load()
+    row_thresh = max(1, int(cw * 0.03))
+    min_block_h = max(4, int(ch * 0.08))
+
+    row_proj = [sum(1 for x in range(cw) if pix[x, y][3] > 20) for y in range(ch)]
+    blocks: list[tuple[int, int]] = []
+    in_b = False
+    sy = 0
+    for y in range(ch):
+        if row_proj[y] > row_thresh and not in_b:
+            in_b = True
+            sy = y
+        elif row_proj[y] <= row_thresh and in_b:
+            in_b = False
+            if (y - sy) >= min_block_h:
+                blocks.append((sy, y))
+    if in_b and (ch - sy) >= min_block_h:
+        blocks.append((sy, ch))
+    return blocks
+
+
+def _column_bounds(spans: list[tuple[int, int]], idx: int, img_w: int) -> tuple[int, int]:
+    """Compute safe, non-overlapping [x0, x1] bounds for column `idx` using neighbor midpoints."""
+    x0 = 0 if idx == 0 else (spans[idx - 1][1] + spans[idx][0]) // 2
+    if idx == len(spans) - 1:
+        # Cap right edge of last column so bottom-right AI watermarks are excluded
+        col_w = max(1, spans[idx][1] - spans[idx][0])
+        x1 = min(img_w, spans[idx][1] + int(col_w * 0.80))
+    else:
+        x1 = (spans[idx][1] + spans[idx + 1][0]) // 2
+    return x0, x1
+
+
+def segment_disassembled_sheet(
+    clean_im: Image.Image,
+    spans: list[tuple[int, int]] | None = None,
+) -> dict[str, Image.Image]:
+    """Segment a horizontally disassembled sprite sheet (4, 5, or 6 columns)."""
+    w, h = clean_im.size
+    if spans is None:
+        spans = _detect_horizontal_spans(clean_im)
+
+    if len(spans) < 4:
+        return segment_standing_character(clean_im)
+
+    if len(spans) >= 6:
+        idx_map = {"head": 0, "arm_l": 1, "torso": 2, "arm_r": 3, "leg_l": 4, "leg_r": 5}
+    elif len(spans) == 5:
+        idx_map = {"head": 0, "arm_l": 1, "torso": 2, "arm_r": 1, "leg_l": 3, "leg_r": 4}
+    else:
+        idx_map = {"head": 0, "arm_l": 1, "torso": 2, "arm_r": 1, "leg_l": 3, "leg_r": 3}
+
+    # 1. Head
+    hx0, hx1 = _column_bounds(spans, idx_map["head"], w)
+    head_col = clean_im.crop((hx0, 0, hx1, h))
+    head_bb = head_col.getchannel("A").getbbox()
+    if head_bb:
+        head_col = head_col.crop(head_bb)
+    # Trim abnormally tall vertical appendages below the head silhouette
+    if head_col.height > head_col.width * 1.6:
+        raw_head = head_col.crop((0, 0, head_col.width, min(head_col.height, int(head_col.width * 1.15))))
+    else:
+        raw_head = head_col
+
+    # 2. Torso (shared horizontal coordinate frame for Upper/Middle/LowerBody)
+    tx0, tx1 = _column_bounds(spans, idx_map["torso"], w)
+    torso_col = clean_im.crop((tx0, 0, tx1, h))
+    t_bb = _solid_bbox(torso_col)
+    if t_bb:
+        torso_col = torso_col.crop(t_bb)
+    t_blocks = _detect_vertical_blocks(torso_col)
+    if t_blocks:
+        torso_col = torso_col.crop((0, t_blocks[0][0], torso_col.width, t_blocks[-1][1]))
+    th = max(3, torso_col.height)
+    ty1 = max(1, int(th * 0.345))
+    ty2 = max(ty1 + 1, int(th * 0.690))
+    raw_ub = torso_col.crop((0, 0, torso_col.width, ty1))
+    raw_mb = torso_col.crop((0, ty1, torso_col.width, ty2))
+    raw_lb = torso_col.crop((0, ty2, torso_col.width, torso_col.height))
+
+    # 3. Arms
+    def _slice_arm(col_idx: int) -> tuple[Image.Image, Image.Image]:
+        ax0, ax1 = _column_bounds(spans, col_idx, w)
+        arm_crop = clean_im.crop((ax0, 0, ax1, h))
+        abb = arm_crop.getchannel("A").getbbox()
+        if abb:
+            arm_crop = arm_crop.crop(abb)
+        v_blocks = _detect_vertical_blocks(arm_crop)
+        if len(v_blocks) >= 2:
+            u_arm = arm_crop.crop((0, v_blocks[0][0], arm_crop.width, v_blocks[0][1]))
+            l_arm = arm_crop.crop((0, v_blocks[1][0], arm_crop.width, v_blocks[1][1]))
+        else:
+            ah = max(2, arm_crop.height)
+            mid = max(1, int(ah * 0.50))
+            u_arm = arm_crop.crop((0, 0, arm_crop.width, mid))
+            l_arm = arm_crop.crop((0, mid, arm_crop.width, arm_crop.height))
+        return u_arm, l_arm
+
+    raw_arm_b, raw_hand_b = _slice_arm(idx_map["arm_l"])
+    raw_arm_f, raw_hand_f = _slice_arm(idx_map["arm_r"])
+
+    # 4. Legs
+    def _slice_leg(col_idx: int) -> tuple[Image.Image, Image.Image, Image.Image]:
+        lx0, lx1 = _column_bounds(spans, col_idx, w)
+        leg_crop = clean_im.crop((lx0, 0, lx1, h))
+        lbb = leg_crop.getchannel("A").getbbox()
+        if lbb:
+            leg_crop = leg_crop.crop(lbb)
+        v_blocks = _detect_vertical_blocks(leg_crop)
+        if len(v_blocks) >= 3:
+            thigh = leg_crop.crop((0, v_blocks[0][0], leg_crop.width, v_blocks[0][1]))
+            calf = leg_crop.crop((0, v_blocks[1][0], leg_crop.width, v_blocks[1][1]))
+            foot = leg_crop.crop((0, v_blocks[2][0], leg_crop.width, v_blocks[2][1]))
+        elif len(v_blocks) == 2:
+            thigh = leg_crop.crop((0, v_blocks[0][0], leg_crop.width, v_blocks[0][1]))
+            lower = leg_crop.crop((0, v_blocks[1][0], leg_crop.width, v_blocks[1][1]))
+            lph = max(2, lower.height)
+            calf = lower.crop((0, 0, lower.width, max(1, int(lph * 0.76))))
+            foot = lower.crop((0, min(lph - 1, int(lph * 0.74)), lower.width, lower.height))
+        else:
+            lh = max(3, leg_crop.height)
+            thigh = leg_crop.crop((0, 0, leg_crop.width, max(1, int(lh * 0.45))))
+            calf = leg_crop.crop((0, max(1, int(lh * 0.45)), leg_crop.width, max(2, int(lh * 0.84))))
+            foot = leg_crop.crop((0, min(lh - 1, int(lh * 0.82)), leg_crop.width, leg_crop.height))
+        return thigh, calf, foot
+
+    raw_leg_f, raw_lleg_f, raw_foot_f = _slice_leg(idx_map["leg_l"])
+    raw_leg_b, raw_lleg_b, raw_foot_b = _slice_leg(idx_map["leg_r"])
+
+    return {
+        "Head": raw_head,
+        "UpperBody": raw_ub,
+        "MiddleBody": raw_mb,
+        "LowerBody": raw_lb,
+        "LegF": raw_leg_f,
+        "LowerLegF": raw_lleg_f,
+        "FootF": raw_foot_f,
+        "LegB": raw_leg_b,
+        "LowerLegB": raw_lleg_b,
+        "FootB": raw_foot_b,
+        "ArmF": raw_arm_f,
+        "HandF": raw_hand_f,
+        "ArmB": raw_arm_b,
+        "HandB": raw_hand_b,
+    }
+
+
+def segment_standing_character(char_im: Image.Image) -> dict[str, Image.Image]:
+    """Segment a single standing full-body character into the 14 Melon Playground parts."""
+    bbox = char_im.getchannel("A").getbbox() or (0, 0, char_im.width, char_im.height)
+    cropped = char_im.crop(bbox)
+    cw, ch = max(4, cropped.width), max(6, cropped.height)
+    if cropped.size != (cw, ch):
+        cropped = cropped.resize((cw, ch), Image.Resampling.NEAREST)
+
+    head_h = max(1, int(ch * 0.22))
+    raw_head = cropped.crop((int(cw * 0.15), 0, max(int(cw * 0.15) + 1, int(cw * 0.85)), head_h))
+
+    torso_x0 = int(cw * 0.20)
+    torso_x1 = max(torso_x0 + 1, int(cw * 0.80))
+    ub_y1 = max(head_h + 1, int(ch * 0.43))
+    mb_y1 = max(ub_y1 + 1, int(ch * 0.62))
+    lb_y1 = max(mb_y1 + 1, int(ch * 0.75))
+
+    raw_ub = cropped.crop((torso_x0, head_h, torso_x1, ub_y1))
+    raw_mb = cropped.crop((torso_x0, ub_y1, torso_x1, mb_y1))
+    raw_lb = cropped.crop((torso_x0, mb_y1, torso_x1, lb_y1))
+
+    left_arm_region = cropped.crop((0, head_h, max(1, int(cw * 0.35)), lb_y1))
+    has_left_arm = left_arm_region.getchannel("A").getextrema()[1] > 20
+    arm_crop = left_arm_region if has_left_arm else cropped.crop((int(cw * 0.05), head_h, max(int(cw * 0.05) + 1, int(cw * 0.40)), lb_y1))
+    ah = max(2, arm_crop.height)
+    raw_arm = arm_crop.crop((0, 0, arm_crop.width, max(1, int(ah * 0.50))))
+    raw_hand = arm_crop.crop((0, max(1, int(ah * 0.50)), arm_crop.width, arm_crop.height))
+
+    leg_region = cropped.crop((0, mb_y1, cw, ch))
+    lh = max(3, leg_region.height)
+    raw_thigh = leg_region.crop((0, 0, cw, max(1, int(lh * 0.48))))
+    raw_calf = leg_region.crop((0, max(1, int(lh * 0.48)), cw, max(2, int(lh * 0.84))))
+    raw_foot = leg_region.crop((0, min(lh - 1, int(lh * 0.82)), cw, leg_region.height))
+
+    return {
+        "Head": raw_head,
+        "UpperBody": raw_ub,
+        "MiddleBody": raw_mb,
+        "LowerBody": raw_lb,
+        "LegF": raw_thigh,
+        "LowerLegF": raw_calf,
+        "FootF": raw_foot,
+        "LegB": raw_thigh,
+        "LowerLegB": raw_calf,
+        "FootB": raw_foot,
+        "ArmF": raw_arm,
+        "HandF": raw_hand,
+        "ArmB": raw_arm,
+        "HandB": raw_hand,
+    }
+
+
+def segment_character(im: Image.Image, mode: str = "auto") -> tuple[dict[str, Image.Image], str, int]:
+    """Segment character image and return (parts, detected_mode, detected_columns)."""
+    spans = _detect_horizontal_spans(im)
+    if mode == "sheet":
+        return segment_disassembled_sheet(im, spans=spans), "sheet", len(spans)
+    if mode == "standing":
+        return segment_standing_character(im), "standing", len(spans)
+
+    if len(spans) >= 4:
+        return segment_disassembled_sheet(im, spans=spans), "sheet", len(spans)
+    return segment_standing_character(im), "standing", len(spans)
+
+
+# --- General Joint Seam Optimizations ---
+
+def apply_seamless_neck_bridge(parts: dict[str, Image.Image]) -> None:
+    """Color-agnostic neck & collar seam flattening for clean ragdoll head rotation."""
+    head_im = parts["Head"].copy()
+    hw, hh = head_im.size
+    hpix = head_im.load()
+    x_min, x_max = int(hw * 0.32), int(hw * 0.68)
+
+    fallback_neck = sample_median_color(head_im, x_min, int(hh * 0.72), x_max, hh, percentile=0.5)
+    for x in range(x_min, x_max):
+        lowest_y = -1
+        for y in range(hh - 1, -1, -1):
+            if hpix[x, y][3] > 80:
+                lowest_y = y
+                break
+        if int(hh * 0.55) <= lowest_y < hh - 1:
+            col = hpix[x, lowest_y] if hpix[x, lowest_y][3] > 180 else fallback_neck
+            shade = (int(col[0] * 0.88), int(col[1] * 0.88), int(col[2] * 0.88), 255)
+            for y in range(lowest_y + 1, hh):
+                hpix[x, y] = shade if x in (x_min, x_max - 1) else (col[0], col[1], col[2], 255)
+    parts["Head"] = head_im
+
+    ub_im = parts["UpperBody"].copy()
+    uw, uh = ub_im.size
+    upix = ub_im.load()
+    ux_min, ux_max = int(uw * 0.24), int(uw * 0.72)
+    max_dip = max(3, int(uh * 0.16))
+    for x in range(ux_min, ux_max):
+        highest_y = -1
+        for y in range(uh):
+            if upix[x, y][3] > 80:
+                highest_y = y
+                break
+        if 0 < highest_y <= max_dip:
+            fill_col = upix[x, highest_y]
+            for y in range(0, highest_y):
+                upix[x, y] = fill_col
+    parts["UpperBody"] = ub_im
+
+
+def apply_smart_hip_underfill(parts: dict[str, Image.Image]) -> None:
+    """Fill hollow bottom-center gaps in LowerBody (e.g. split hems) using upper-leg tone."""
+    lb_im = parts["LowerBody"].copy()
+    leg_im = parts["LegF"]
+    lw, lh = lb_im.size
+    lpix = lb_im.load()
+
+    lx_min, lx_max = int(lw * 0.24), int(lw * 0.76)
+    top_solid = sum(1 for x in range(lx_min, lx_max) if lpix[x, int(lh * 0.25)][3] > 120)
+    bot_empty = sum(1 for x in range(lx_min, lx_max) if lpix[x, lh - 1][3] < 120)
+    span_w = max(1, lx_max - lx_min)
+    if top_solid < span_w * 0.5 or bot_empty < span_w * 0.25:
+        return
+
+    base_col = sample_median_color(leg_im, 0, 0, leg_im.width, max(1, leg_im.height // 2), percentile=0.35)
+    base_shade = (int(base_col[0] * 0.80), int(base_col[1] * 0.80), int(base_col[2] * 0.80), 255)
+
+    for x in range(lx_min, lx_max):
+        for y in range(int(lh * 0.40), lh):
+            if lpix[x, y][3] < 120:
+                lpix[x, y] = base_shade if x in (lx_min, lx_max - 1) else base_col
+    parts["LowerBody"] = lb_im
+
+
+# --- Flesh & Bone Anatomy Generator ---
+
+def generate_anatomy_layers(
+    parts: dict[str, Image.Image],
+) -> tuple[dict[str, Image.Image], dict[str, Image.Image]]:
+    """Procedurally generate silhouette-matched Flesh (secondTextures) and Bone (thirdTextures)."""
+    flesh_parts: dict[str, Image.Image] = {}
+    bone_parts: dict[str, Image.Image] = {}
+
+    c_meat = (212, 146, 134, 255)
+    c_meat_shade = (186, 122, 112, 255)
+    c_bone = (244, 242, 236, 255)
+    c_bone_shade = (212, 208, 200, 255)
+    c_socket = (52, 48, 46, 255)
+
+    for name in LIVING_PART_NAMES:
+        base_im = parts[name]
+        bw, bh = base_im.size
+        bpix = base_im.load()
+
+        flesh_im = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        bone_im = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        fpix = flesh_im.load()
+        bopix = bone_im.load()
+        cx = bw // 2
+        rib_step = max(3, bh // 12)
+
+        for y in range(bh):
+            for x in range(bw):
+                if bpix[x, y][3] <= 40:
+                    continue
+                fpix[x, y] = c_meat_shade if (x + y) % 3 == 0 else c_meat
+
+                if name == "Head":
+                    if abs(x - int(bw * 0.62)) <= max(1, bw // 24) and abs(y - int(bh * 0.46)) <= max(1, bh // 24):
+                        bopix[x, y] = c_socket
+                    elif y >= bh - max(2, bh // 12) and abs(x - cx) <= max(2, bw // 8):
+                        bopix[x, y] = c_bone_shade
+                    else:
+                        bopix[x, y] = c_bone
+                elif "Body" in name:
+                    if abs(x - cx) <= max(1, bw // 16):
+                        bopix[x, y] = c_bone
+                    elif y % rib_step == 0 and int(bw * 0.15) <= x <= int(bw * 0.85):
+                        bopix[x, y] = c_bone_shade
+                else:
+                    if abs(x - cx) <= max(1, bw // 12) or y in (0, 1, bh - 2, bh - 1):
+                        bopix[x, y] = c_bone
+
+        flesh_parts[name] = flesh_im
+        bone_parts[name] = bone_im
+
+    return flesh_parts, bone_parts
+
+
+# --- Icon Generator ---
+
+def generate_mod_icon(head_im: Image.Image) -> bytes:
+    """Generate a crisp 37x32 Melon Playground mod card icon."""
+    icon = Image.new("RGBA", (37, 32), (0, 0, 0, 0))
+    pix = icon.load()
+    for y in range(32):
+        for x in range(37):
+            if (x in (0, 36)) and (y in (0, 31)):
+                continue
+            is_edge = x in (0, 36) or y in (0, 31)
+            pix[x, y] = (78, 84, 96, 255) if is_edge else (36, 40, 48, 255)
+
+    scaled_head = head_im.resize((20, 20), Image.Resampling.LANCZOS)
+    icon.paste(scaled_head, (8, 6), scaled_head)
+    return _png_bytes(icon)
+
+
+# --- Standalone Built-in Preview Renderer ---
+
+def _draw_figure_on_canvas(
+    canvas: Image.Image,
+    parts: dict[str, Image.Image],
+    cx: int,
+    top_y: int,
+    ppm: float,
+    global_ppu: float | None = None,
+) -> None:
+    def _scale(name: str) -> Image.Image:
+        im = parts[name]
+        if global_ppu and global_ppu > 0:
+            ppu = global_ppu
+        else:
+            ppu = im.height / TARGET_PHYS_HEIGHTS[name]
+        tw = max(1, round((im.width / ppu) * ppm))
+        th = max(1, round((im.height / ppu) * ppm))
+        return im.resize((tw, th), Image.Resampling.NEAREST)
+
+    s = {k: _scale(k) for k in LIVING_PART_NAMES}
+
+    y_head = top_y
+    y_ub = y_head + s["Head"].height
+    y_mb = y_ub + s["UpperBody"].height
+    y_lb = y_mb + s["MiddleBody"].height
+    y_leg = y_lb + s["LowerBody"].height - max(1, int(s["LowerBody"].height * 0.08))
+    y_lleg = y_leg + s["LegF"].height
+    y_foot = y_lleg + s["LowerLegF"].height
+
+    y_arm = y_ub + int(s["UpperBody"].height * 0.12)
+    y_hand = y_arm + s["ArmF"].height
+
+    arm_dx = max(4, int(s["UpperBody"].width * 0.42))
+    leg_dx = max(1, int(s["LegF"].width * 0.12))
+
+    draw_plan = [
+        ("ArmB", cx - arm_dx - s["ArmB"].width // 2, y_arm),
+        ("HandB", cx - arm_dx - s["HandB"].width // 2, y_hand),
+        ("LegB", cx - leg_dx - s["LegB"].width // 2, y_leg),
+        ("LowerLegB", cx - leg_dx - s["LowerLegB"].width // 2, y_lleg),
+        ("FootB", cx - leg_dx - s["LegB"].width // 2, y_foot),
+        ("LowerBody", cx - s["LowerBody"].width // 2, y_lb),
+        ("MiddleBody", cx - s["MiddleBody"].width // 2, y_mb),
+        ("UpperBody", cx - s["UpperBody"].width // 2, y_ub),
+        ("Head", cx - s["Head"].width // 2, y_head),
+        ("LegF", cx + leg_dx - s["LegF"].width // 2, y_leg),
+        ("LowerLegF", cx + leg_dx - s["LowerLegF"].width // 2, y_lleg),
+        ("FootF", cx + leg_dx - s["LegF"].width // 2, y_foot),
+        ("ArmF", cx + arm_dx - s["ArmF"].width // 2, y_arm),
+        ("HandF", cx + arm_dx - s["HandF"].width // 2, y_hand),
+    ]
+    for name, px, py in draw_plan:
+        canvas.paste(s[name], (px, py), s[name])
+
+
+def render_previews_bytes(
+    parts: dict[str, Image.Image],
+    flesh_parts: dict[str, Image.Image],
+    bone_parts: dict[str, Image.Image],
+    icon_bytes: bytes,
+    global_ppu: float | None = None,
+) -> tuple[bytes, bytes]:
+    """Render assembled preview and 3-layer anatomy preview PNG bytes."""
+
+    def _make_bg(w: int, h: int) -> Image.Image:
+        bg = Image.new("RGBA", (w, h), (30, 33, 42, 255))
+        draw = ImageDraw.Draw(bg)
+        for gx in range(0, w, 40):
+            draw.line([(gx, 0), (gx, h)], fill=(44, 48, 60, 255), width=1)
+        for gy in range(0, h, 40):
+            draw.line([(0, gy), (w, gy)], fill=(44, 48, 60, 255), width=1)
+        return bg
+
+    icon_im = Image.open(io.BytesIO(icon_bytes)).resize((74, 64), Image.Resampling.NEAREST)
+
+    c1 = _make_bg(420, 620)
+    _draw_figure_on_canvas(c1, parts, cx=210, top_y=105, ppm=240.0, global_ppu=global_ppu)
+    c1.paste(icon_im, (16, 16), icon_im)
+    prev_bytes = _png_bytes(c1.convert("RGB"))
+
+    c2 = _make_bg(720, 620)
+    _draw_figure_on_canvas(c2, parts, cx=180, top_y=105, ppm=230.0, global_ppu=global_ppu)
+    _draw_figure_on_canvas(c2, flesh_parts, cx=360, top_y=105, ppm=230.0, global_ppu=global_ppu)
+    _draw_figure_on_canvas(c2, bone_parts, cx=540, top_y=105, ppm=230.0, global_ppu=global_ppu)
+    c2.paste(icon_im, (16, 16), icon_im)
+    anat_bytes = _png_bytes(c2.convert("RGB"))
+
+    return prev_bytes, anat_bytes
+
+
+# --- Melmod File Builder ---
+
+def build_melmod_bytes(
+    *,
+    name: str,
+    unique_id: str | None = None,
+    icon_png_bytes: bytes,
+    parts: dict[str, Image.Image],
+    flesh_parts: dict[str, Image.Image] | None = None,
+    bone_parts: dict[str, Image.Image] | None = None,
+    blood_color: tuple[float, float, float, float] = (0.85, 0.12, 0.12, 1.0),
+    global_ppu: float | None = None,
+) -> bytes:
+    """Build a valid Melon Playground convertVersion: 2 .melmod JSON payload as UTF-8 bytes."""
+    safe_uid_base = "".join(c if c.isalnum() or c == "_" else "_" for c in name.lower().replace(" ", "_")).strip("_") or "skin"
+    uid = unique_id or f"{safe_uid_base}_{uuid.uuid4().hex[:8]}"
+    manifest_id = str(uuid.uuid4())
+
+    parts_list: list[dict[str, Any]] = []
+    second_textures: list[str] = []
+    third_textures: list[str] = []
+
+    for name_key in LIVING_PART_NAMES:
+        img = parts[name_key]
+        raw_png = _png_bytes(img)
+        if global_ppu and global_ppu > 0:
+            ppu = round(global_ppu, 1)
+            phys_h = img.height / ppu
+        else:
+            phys_h = TARGET_PHYS_HEIGHTS.get(name_key, 0.20)
+            ppu = round(img.height / phys_h, 1)
+
+        col_dict = {
+            "colliderIndex": 0,
+            "materialIndex": 2,
+            "position": {"x": 0.0, "y": 0.0},
+            "size": {"x": round(img.width / ppu, 3), "y": round(phys_h, 3)},
+            "IsTrigger": False,
+            "points": [],
+            "Id": {"Value": str(uuid.uuid4())},
+        }
+
+        parts_list.append(
+            {
+                "mainTexture": encode_ap_hex(raw_png),
+                "pixelsPerUnit": ppu,
+                "mainTextureWidth": img.width,
+                "mainTextureHeight": img.height,
+                "collidersJson": [json.dumps(col_dict, ensure_ascii=False)],
+                "glowMap": [],
+                "grabPosition": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "canBeTaken": False,
+                "canGlow": False,
+                "canBurn": True,
+                "canFloat": True,
+                "RotateViaPointer": False,
+            }
+        )
+
+        second_textures.append(
+            encode_ap_hex(_png_bytes(flesh_parts[name_key])) if (flesh_parts and name_key in flesh_parts) else ""
+        )
+        third_textures.append(
+            encode_ap_hex(_png_bytes(bone_parts[name_key])) if (bone_parts and name_key in bone_parts) else ""
+        )
+
+    scripts_data = [
+        {
+            "ExplosiveModels": [],
+            "BladeModels": [],
+            "SprayModels": [],
+            "ItemThrowerModels": [],
+            "GrabModels": [
+                {
+                    "Id": {"Value": ""},
+                    "IsNull": False,
+                    "IsCustomModel": True,
+                    "UiOrderIndex": 0,
+                    "GrabLocalPoint": {"SpawnPosition": {"x": 0.0, "y": -0.08}, "Path": ""},
+                }
+            ],
+            "EmptyBlocks": [],
+            "Path": path,
+        }
+        for path in ("Head/UpperBody/ArmB/HandB", "Head/UpperBody/ArmF/HandF")
+    ]
+
+    mod_data = {
+        "convertVersion": 2,
+        "isActivated": True,
+        "uniqueId": uid,
+        "category": "Living",
+        "customCategory": "",
+        "modType": 1,
+        "type": "Living",
+        "icon": list(icon_png_bytes),
+        "iconWidth": 37,
+        "iconHeight": 32,
+        "parts": parts_list,
+        "modHuman": [
+            {
+                "canBlink": True,
+                "eyeLid": {"r": 0.85, "g": 0.85, "b": 0.85, "a": 1.0},
+                "bloodColor": {
+                    "r": blood_color[0],
+                    "g": blood_color[1],
+                    "b": blood_color[2],
+                    "a": blood_color[3],
+                },
+                "eyePos": [],
+                "secondTextures": second_textures,
+                "thirdTextures": third_textures,
+            }
+        ],
+        "modFirearms": [],
+        "metadata": {"ManifestId": manifest_id, "Name": name},
+        "colorData": [],
+        "ScriptsData": scripts_data,
+    }
+
+    return json.dumps(mod_data, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+# --- In-Memory Conversion Entry Point ---
+
+def convert_image_bytes(
+    image_bytes: bytes,
+    *,
+    name: str = "Custom Character",
+    mode: str = "auto",
+    res_mode: str = "melon",
+    bg_hint: str = "auto",
+    tolerance: int = 28,
+    blood_color: tuple[float, float, float, float] = (0.85, 0.12, 0.12, 1.0),
+    flip_horizontal: bool = False,
+    pixel_art_nearest: bool = False,
+    crisp_alpha: bool = True,
+    neck_bridge: bool = True,
+    hip_fill: bool = True,
+    width_scale: float = 1.0,
+    include_previews: bool = True,
+    include_parts: bool = True,
+) -> dict[str, Any]:
+    """Convert raw uploaded image bytes into .melmod bytes + optional previews & 14 parts."""
+    raw_im = Image.open(io.BytesIO(image_bytes))
+    raw_im.load()
+
+    # Cap extremely large inputs to keep BFS & memory fast on lightweight servers
+    if max(raw_im.width, raw_im.height) > MAX_PROCESS_DIM:
+        scale = MAX_PROCESS_DIM / max(raw_im.width, raw_im.height)
+        new_size = (max(1, int(raw_im.width * scale)), max(1, int(raw_im.height * scale)))
+        raw_im = raw_im.resize(new_size, Image.Resampling.LANCZOS)
+
+    clean_im = remove_background(raw_im, bg_hint=bg_hint, tolerance=tolerance)
+    raw_parts, detected_mode, detected_columns = segment_character(clean_im, mode=mode)
+
+    if flip_horizontal:
+        raw_parts = {k: v.transpose(Image.Transpose.FLIP_LEFT_RIGHT) for k, v in raw_parts.items()}
+
+    # Unified Global-Scale Resample (true to real relative sizes in the input image)
+    res_filter = Image.Resampling.NEAREST if pixel_art_nearest else Image.Resampling.LANCZOS
+    torso_keys = {"UpperBody", "MiddleBody", "LowerBody"}
+
+    cropped_parts: dict[str, Image.Image] = {}
+    for k in LIVING_PART_NAMES:
+        p_img = raw_parts[k]
+        if k not in torso_keys:
+            bb = _solid_bbox(p_img, 20)
+            if bb:
+                p_img = p_img.crop(bb)
+        cropped_parts[k] = p_img
+
+    raw_head_h = cropped_parts["Head"].height
+    raw_torso_h = (
+        cropped_parts["UpperBody"].height
+        + cropped_parts["MiddleBody"].height
+        + cropped_parts["LowerBody"].height
+    )
+    raw_leg_h = (
+        cropped_parts["LegF"].height
+        + cropped_parts["LowerLegF"].height
+        + cropped_parts["FootF"].height
+    )
+    raw_total_h = max(1, raw_head_h + raw_torso_h + raw_leg_h)
+
+    total_char_height_m = 1.42
+    if res_mode == "std":
+        target_total_px = 114.0
+    elif res_mode == "melon":
+        target_total_px = 152.0
+    elif res_mode == "hd":
+        target_total_px = 340.0
+    else:  # native
+        target_total_px = float(raw_total_h)
+
+    global_scale = target_total_px / raw_total_h
+    global_ppu = target_total_px / total_char_height_m
+
+    final_parts: dict[str, Image.Image] = {}
+    for k in LIVING_PART_NAMES:
+        p_img = cropped_parts[k]
+        tw = max(4, round(p_img.width * global_scale * width_scale))
+        th = max(4, round(p_img.height * global_scale))
+        if res_mode != "native" or abs(width_scale - 1.0) > 1e-3:
+            p_img = p_img.resize((tw, th), res_filter)
+        if crisp_alpha:
+            p_img = binarize_alpha(p_img)
+        final_parts[k] = p_img
+
+    if neck_bridge:
+        apply_seamless_neck_bridge(final_parts)
+    if hip_fill:
+        apply_smart_hip_underfill(final_parts)
+
+    flesh_parts, bone_parts = generate_anatomy_layers(final_parts)
+    icon_bytes = generate_mod_icon(final_parts["Head"])
+
+    melmod_bytes = build_melmod_bytes(
+        name=name,
+        icon_png_bytes=icon_bytes,
+        parts=final_parts,
+        flesh_parts=flesh_parts,
+        bone_parts=bone_parts,
+        blood_color=blood_color,
+        global_ppu=global_ppu,
+    )
+
+    result: dict[str, Any] = {
+        "melmod_bytes": melmod_bytes,
+        "icon_bytes": icon_bytes,
+        "detected_mode": detected_mode,
+        "detected_columns": detected_columns,
+        "global_ppu": round(global_ppu, 1),
+    }
+
+    if include_previews:
+        prev_bytes, anat_bytes = render_previews_bytes(
+            final_parts, flesh_parts, bone_parts, icon_bytes, global_ppu=global_ppu
+        )
+        result["preview_bytes"] = prev_bytes
+        result["anatomy_bytes"] = anat_bytes
+
+    if include_parts:
+        parts_out = []
+        for k in LIVING_PART_NAMES:
+            im = final_parts[k]
+            parts_out.append(
+                {
+                    "name": k,
+                    "label": PART_LABELS_ZH.get(k, k),
+                    "width": im.width,
+                    "height": im.height,
+                    "png_bytes": _png_bytes(im),
+                }
+            )
+        result["parts"] = parts_out
+
+    return result
+
+
+# --- V2 Side-Profile Silhouette Template Generator ---
+
+def build_v2_template_bytes(labeled: bool = False) -> bytes:
+    """Generate the V2 1024x576 side-profile silhouette AI template as PNG bytes."""
+    w, h = 1024, 576
+    bg = (255, 255, 255)
+    c_line = (110, 118, 130)
+    c_fill = (205, 212, 222)
+    c_shade = (176, 185, 198)
+    c_accent = (148, 158, 174)
+    c_skin = (232, 216, 204)
+    c_eye = (100, 108, 120)
+
+    im = Image.new("RGB", (w, h), bg)
+    draw = ImageDraw.Draw(im)
+
+    def _rounded(box: tuple[int, int, int, int], r: int, fill: tuple[int, int, int]) -> None:
+        draw.rounded_rectangle(box, radius=r, fill=fill, outline=c_line, width=2)
+
+    # Column 1: HEAD (Compact side profile facing RIGHT + solid neck)
+    _rounded((48, 72, 168, 188), 22, c_skin)
+    draw.polygon([(166, 126), (178, 140), (166, 148)], fill=c_skin, outline=c_line)
+    draw.line([(166, 128), (166, 146)], fill=c_skin, width=3)
+    draw.pieslice([46, 68, 170, 176], start=175, end=355, fill=c_shade, outline=c_line, width=2)
+    draw.rounded_rectangle((46, 98, 92, 176), radius=12, fill=c_shade, outline=c_line, width=2)
+    draw.ellipse((136, 122, 150, 134), fill=c_eye)
+    _rounded((86, 182, 132, 224), 6, c_skin)
+
+    # Column 2: LEFT ARM
+    _rounded((248, 68, 294, 232), 12, c_fill)
+    draw.rounded_rectangle((250, 70, 292, 102), radius=8, fill=c_accent)
+    _rounded((248, 258, 294, 428), 12, c_fill)
+    draw.rounded_rectangle((250, 360, 292, 426), radius=8, fill=c_accent)
+    _rounded((288, 386, 304, 412), 5, c_accent)
+
+    # Column 3: TORSO (Side profile facing RIGHT)
+    torso_poly = [
+        (408, 60),
+        (468, 60),
+        (502, 118),
+        (494, 240),
+        (508, 456),
+        (388, 468),
+        (396, 240),
+        (392, 112),
+    ]
+    draw.polygon(torso_poly, fill=c_fill, outline=c_line)
+    back_shade = [
+        (408, 62), (432, 62), (424, 240), (422, 464), (390, 466), (398, 240), (394, 112)
+    ]
+    draw.polygon(back_shade, fill=c_shade)
+    draw.polygon([(446, 62), (470, 62), (490, 106), (464, 106)], fill=c_accent)
+    draw.polygon([(396, 260), (496, 260), (498, 282), (395, 282)], fill=c_accent)
+    draw.line(torso_poly + [torso_poly[0]], fill=c_line, width=2)
+
+    # Column 4: RIGHT ARM
+    _rounded((588, 68, 634, 232), 12, c_fill)
+    draw.rounded_rectangle((590, 70, 632, 102), radius=8, fill=c_accent)
+    _rounded((588, 258, 634, 428), 12, c_fill)
+    draw.rounded_rectangle((590, 360, 632, 426), radius=8, fill=c_accent)
+    _rounded((628, 386, 644, 412), 5, c_accent)
+
+    # Column 5 & 6: LEFT & RIGHT LEGS
+    for lx in (720, 864):
+        _rounded((lx, 74, lx + 68, 264), 14, c_shade)
+        _rounded((lx, 290, lx + 68, 468), 14, c_shade)
+        _rounded((lx - 2, 456, lx + 106, 512), 14, c_accent)
+
+    if labeled:
+        boxes = {
+            "1. HEAD (Side Right + Neck)": (32, 48, 192, 236),
+            "2. LEFT ARM": (222, 48, 326, 444),
+            "3. TORSO (Side Profile Right!)": (368, 40, 528, 486),
+            "4. RIGHT ARM": (562, 48, 666, 444),
+            "5. LEFT LEG": (704, 56, 840, 528),
+            "6. RIGHT LEG": (848, 56, 984, 528),
+        }
+        colors = [
+            (220, 68, 60),
+            (230, 126, 34),
+            (41, 128, 185),
+            (142, 68, 173),
+            (39, 174, 96),
+            (22, 160, 133),
+        ]
+        for (label, (x0, y0, x1, y1)), col in zip(boxes.items(), colors):
+            draw.rectangle([x0, y0, x1, y1], outline=col, width=2)
+            draw.rectangle([x0, y0 - 18, x0 + len(label) * 6 + 12, y0], fill=col)
+            draw.text((x0 + 6, y0 - 15), label, fill=(255, 255, 255))
+
+        draw.line([(28, 230), (196, 230)], fill=(220, 40, 40), width=3)
+        draw.rectangle([28, 236, 200, 256], fill=(220, 40, 40))
+        draw.text((34, 240), "NO HAIR/CLOTH BELOW LINE", fill=(255, 255, 255))
+
+        draw.rectangle([368, 492, 536, 514], fill=(41, 128, 185))
+        draw.text((374, 497), "SIDE PROFILE FACING RIGHT ->", fill=(255, 255, 255))
+
+    return _png_bytes(im)
+
+
+# --- V3 Official Melon Playground Chunky Pixel Template Generator ---
+
+_OFFICIAL_HEAD_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAYAAABWdVznAAAAsklEQVR4nGN0CBJiIAWwILH/"
+    "E1DLiKwBrFjThBvMeXD9O4OCJicDOycTw8/v/xiun/kKU8PIBNMOUswnxALG6kYQNgjwCbHAD"
+    "QIBuAYYEBRlYXj/6jeYlpBjw3AXhgZkp4FAZ8Z9whqQQfkMRRQ+cijBAdSTYPDl41+Gb5//4t"
+    "bw/vUfBgl5djAbFEKCYqwMn9//Ybh75TuqBpCpyG5HBjDFyBpAkfIf2SlYAErEwQUIAQCSyjK"
+    "v6WxfKwAAAABJRU5ErkJggg=="
+)
+
+
+def build_v3_template_bytes(labeled: bool = False) -> bytes:
+    """Generate V3 Official Melon Playground chunky-pixel reference template (1024x576)."""
+    w, h = 1024, 576
+    px = 10
+    bg = (255, 255, 255)
+
+    c_out = (64, 82, 18)
+    c_out2 = (73, 93, 20)
+    c_shade = (95, 121, 26)
+    c_mottle = (105, 134, 29)
+    c_base = (119, 152, 33)
+    c_light = (136, 173, 37)
+
+    im = Image.new("RGB", (w, h), bg)
+    draw = ImageDraw.Draw(im)
+
+    def _draw_part(
+        x0: int,
+        y0: int,
+        cols: int,
+        rows: int,
+        *,
+        round_corners: bool = True,
+        seed: int = 0,
+    ) -> None:
+        for r in range(rows):
+            for c in range(cols):
+                if round_corners and (
+                    (r == 0 and c == 0)
+                    or (r == 0 and c == cols - 1)
+                    or (r == rows - 1 and c == 0)
+                    or (r == rows - 1 and c == cols - 1)
+                ):
+                    continue
+                is_border = (
+                    r == 0
+                    or r == rows - 1
+                    or c == 0
+                    or c == cols - 1
+                    or (round_corners and cols >= 8 and r in (1, rows - 2) and c in (1, cols - 2))
+                )
+                if is_border:
+                    col = c_out
+                elif c == 1 or r == rows - 2:
+                    col = c_shade
+                elif c == cols - 2 and r <= rows - 3:
+                    col = c_light
+                else:
+                    hv = (c * 37 + r * 17 + seed * 13) % 19
+                    if hv == 0:
+                        col = c_shade
+                    elif hv in (1, 2):
+                        col = c_mottle
+                    elif hv in (3, 4):
+                        col = c_light
+                    else:
+                        col = c_base
+                rx = x0 + c * px
+                ry = y0 + r * px
+                draw.rectangle([rx, ry, rx + px - 1, ry + px - 1], fill=col)
+
+    # Column 1: Official 12x12 Melon Head + flat 4x3 neck
+    hx, hy = 48, 72
+    _draw_part(hx + 4 * px, hy + 11 * px, 4, 3, round_corners=False, seed=2)
+    try:
+        head_raw = Image.open(io.BytesIO(base64.b64decode(_OFFICIAL_HEAD_B64))).convert("RGBA")
+        head_scaled = head_raw.resize((head_raw.width * px, head_raw.height * px), Image.Resampling.NEAREST)
+        im.paste(head_scaled, (hx, hy), head_scaled)
+    except Exception:
+        _draw_part(hx, hy, 12, 12, round_corners=True, seed=1)
+
+    # Column 2 & 4: Left & Right Arms
+    for idx, ax in enumerate((236, 592)):
+        _draw_part(ax, 72, 5, 16, round_corners=True, seed=10 + idx)
+        _draw_part(ax, 252, 5, 17, round_corners=True, seed=20 + idx)
+        draw.rectangle([ax + 5 * px, 252 + 12 * px, ax + 6 * px - 1, 252 + 15 * px - 1], fill=c_out)
+
+    # Column 3: Torso (14x41)
+    tx, ty = 372, 56
+    _draw_part(tx, ty, 14, 41, round_corners=True, seed=30)
+    for r in range(1, 4):
+        for c in range(9, 13):
+            draw.rectangle([tx + c * px, ty + r * px, tx + (c + 1) * px - 1, ty + (r + 1) * px - 1], fill=c_out2)
+    for c in range(1, 13):
+        draw.rectangle([tx + c * px, ty + 21 * px, tx + (c + 1) * px - 1, ty + 22 * px - 1], fill=c_out2)
+
+    # Column 5 & 6: Left & Right Legs
+    for idx, lx in enumerate((720, 864)):
+        _draw_part(lx, 80, 6, 18, round_corners=True, seed=40 + idx)
+        _draw_part(lx, 280, 5, 18, round_corners=True, seed=50 + idx)
+        _draw_part(lx, 450, 9, 5, round_corners=True, seed=60 + idx)
+
+    if labeled:
+        boxes = {
+            "1. OFFICIAL MELON HEAD (12x12)": (36, 52, 180, 220),
+            "2. LEFT ARM": (224, 52, 304, 434),
+            "3. TORSO (Side Right ->)": (360, 38, 524, 478),
+            "4. RIGHT ARM": (580, 52, 660, 434),
+            "5. LEFT LEG": (708, 60, 822, 512),
+            "6. RIGHT LEG": (852, 60, 966, 512),
+        }
+        colors = [
+            (220, 68, 60),
+            (230, 126, 34),
+            (41, 128, 185),
+            (142, 68, 173),
+            (39, 174, 96),
+            (22, 160, 133),
+        ]
+        for (label, (x0, y0, x1, y1)), col in zip(boxes.items(), colors):
+            draw.rectangle([x0, y0, x1, y1], outline=col, width=2)
+            draw.rectangle([x0, y0 - 18, x0 + len(label) * 6 + 12, y0], fill=col)
+            draw.text((x0 + 6, y0 - 15), label, fill=(255, 255, 255))
+
+        draw.line([(32, 216), (184, 216)], fill=(220, 40, 40), width=3)
+        draw.rectangle([32, 222, 198, 242], fill=(220, 40, 40))
+        draw.text((38, 226), "NO HAIR/CLOTH BELOW LINE", fill=(255, 255, 255))
+
+    return _png_bytes(im)

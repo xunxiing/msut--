@@ -8,6 +8,11 @@ export type SkinPartItem = {
   dataUrl: string
 }
 
+export type PartScaleValue = {
+  w: number
+  h: number
+}
+
 export type SkinConvertOptions = {
   name: string
   mode: 'auto' | 'sheet' | 'standing'
@@ -16,6 +21,7 @@ export type SkinConvertOptions = {
   tolerance: number
   blood_color: string
   width_scale: number
+  part_scales?: Record<string, PartScaleValue>
   flip_horizontal: boolean
   pixel_art_nearest: boolean
   crisp_alpha: boolean
@@ -50,6 +56,9 @@ export async function convertImageToSkin(
   form.append('tolerance', String(options.tolerance))
   form.append('blood_color', options.blood_color)
   form.append('width_scale', String(options.width_scale))
+  if (options.part_scales && Object.keys(options.part_scales).length > 0) {
+    form.append('part_scales', JSON.stringify(options.part_scales))
+  }
   form.append('flip_horizontal', String(options.flip_horizontal))
   form.append('pixel_art_nearest', String(options.pixel_art_nearest))
   form.append('crisp_alpha', String(options.crisp_alpha))

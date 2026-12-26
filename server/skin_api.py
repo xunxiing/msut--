@@ -1,4 +1,5 @@
 import base64
+import json
 import logging
 import re
 from functools import lru_cache
@@ -39,6 +40,17 @@ def _to_data_url(png_bytes: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
 
+def _parse_part_scales(raw: str) -> dict | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        parsed = json.loads(s)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 @lru_cache(maxsize=4)
 def _cached_template_png(version: str, labeled: bool) -> bytes:
     if version == "v2":
@@ -76,6 +88,7 @@ async def convert_skin(
     tolerance: int = Form(default=28),
     blood_color: str = Form(default="red"),
     width_scale: float = Form(default=1.0),
+    part_scales: str = Form(default=""),
     flip_horizontal: str = Form(default="false"),
     pixel_art_nearest: str = Form(default="false"),
     crisp_alpha: str = Form(default="true"),
@@ -112,6 +125,7 @@ async def convert_skin(
             tolerance=tol,
             blood_color=blood,
             width_scale=w_scale,
+            part_scales=_parse_part_scales(part_scales),
             flip_horizontal=parse_bool(flip_horizontal, False),
             pixel_art_nearest=parse_bool(pixel_art_nearest, False),
             crisp_alpha=parse_bool(crisp_alpha, True),
@@ -161,6 +175,7 @@ async def generate_skin_file(
     tolerance: int = Form(default=28),
     blood_color: str = Form(default="red"),
     width_scale: float = Form(default=1.0),
+    part_scales: str = Form(default=""),
     flip_horizontal: str = Form(default="false"),
     pixel_art_nearest: str = Form(default="false"),
     crisp_alpha: str = Form(default="true"),
@@ -197,6 +212,7 @@ async def generate_skin_file(
             tolerance=tol,
             blood_color=blood,
             width_scale=w_scale,
+            part_scales=_parse_part_scales(part_scales),
             flip_horizontal=parse_bool(flip_horizontal, False),
             pixel_art_nearest=parse_bool(pixel_art_nearest, False),
             crisp_alpha=parse_bool(crisp_alpha, True),

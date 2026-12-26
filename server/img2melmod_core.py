@@ -441,13 +441,61 @@ def _detect_vertical_blocks(crop_im: Image.Image) -> list[tuple[int, int]]:
     return blocks
 
 
-def _column_bounds(spans: list[tuple[int, int]], idx: int, img_w: int) -> tuple[int, int]:
-    """Compute safe, non-overlapping [x0, x1] bounds for column `idx` using neighbor midpoints."""
-    x0 = 0 if idx == 0 else (spans[idx - 1][1] + spans[idx][0]) // 2
+def _find_valley_x(clean_im: Image.Image, x_left: int, x_right: int) -> int:
+    """Find the safest vertical cut x between x_left and x_right using full-height projection.
+
+    Picks the midpoint of the widest zero-pixel gap (or the lowest-density column if no full gap exists),
+    so right-facing boots/sleeves extending past the calf midpoint never get clipped or leak into the next column.
+    """
+    if x_right <= x_left + 1:
+        return (x_left + x_right) // 2
+    w, h = clean_im.size
+    x0 = max(0, min(w - 1, x_left))
+    x1 = max(x0 + 1, min(w, x_right))
+    pix = clean_im.load()
+    counts = [sum(1 for y in range(h) if pix[x, y][3] > 20) for x in range(x0, x1)]
+
+    # Find widest contiguous zero-count gap
+    best_start, best_len = -1, 0
+    cur_start, cur_len = -1, 0
+    for i, c in enumerate(counts):
+        if c == 0:
+            if cur_start < 0:
+                cur_start = i
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_start, cur_len = -1, 0
+    if best_len > 0:
+        return x0 + best_start + best_len // 2
+
+    # Fallback: column with minimum opaque pixels
+    min_c = min(counts)
+    min_indices = [i for i, c in enumerate(counts) if c == min_c]
+    return x0 + min_indices[len(min_indices) // 2]
+
+
+def _column_bounds(
+    spans: list[tuple[int, int]],
+    idx: int,
+    img_w: int,
+    clean_im: Image.Image | None = None,
+) -> tuple[int, int]:
+    """Compute safe, non-overlapping [x0, x1] bounds for column `idx` using full-height valleys."""
+    if idx == 0:
+        x0 = 0
+    elif clean_im is not None:
+        x0 = _find_valley_x(clean_im, spans[idx - 1][1], spans[idx][0])
+    else:
+        x0 = (spans[idx - 1][1] + spans[idx][0]) // 2
+
     if idx == len(spans) - 1:
         # Cap right edge of last column so bottom-right AI watermarks are excluded
         col_w = max(1, spans[idx][1] - spans[idx][0])
         x1 = min(img_w, spans[idx][1] + int(col_w * 0.80))
+    elif clean_im is not None:
+        x1 = _find_valley_x(clean_im, spans[idx][1], spans[idx + 1][0])
     else:
         x1 = (spans[idx][1] + spans[idx + 1][0]) // 2
     return x0, x1
@@ -473,7 +521,7 @@ def segment_disassembled_sheet(
         idx_map = {"head": 0, "arm_l": 1, "torso": 2, "arm_r": 1, "leg_l": 3, "leg_r": 3}
 
     # 1. Head
-    hx0, hx1 = _column_bounds(spans, idx_map["head"], w)
+    hx0, hx1 = _column_bounds(spans, idx_map["head"], w, clean_im)
     head_col = clean_im.crop((hx0, 0, hx1, h))
     head_bb = head_col.getchannel("A").getbbox()
     if head_bb:
@@ -485,7 +533,7 @@ def segment_disassembled_sheet(
         raw_head = head_col
 
     # 2. Torso (shared horizontal coordinate frame for Upper/Middle/LowerBody)
-    tx0, tx1 = _column_bounds(spans, idx_map["torso"], w)
+    tx0, tx1 = _column_bounds(spans, idx_map["torso"], w, clean_im)
     torso_col = clean_im.crop((tx0, 0, tx1, h))
     t_bb = _solid_bbox(torso_col)
     if t_bb:
@@ -502,7 +550,7 @@ def segment_disassembled_sheet(
 
     # 3. Arms
     def _slice_arm(col_idx: int) -> tuple[Image.Image, Image.Image]:
-        ax0, ax1 = _column_bounds(spans, col_idx, w)
+        ax0, ax1 = _column_bounds(spans, col_idx, w, clean_im)
         arm_crop = clean_im.crop((ax0, 0, ax1, h))
         abb = arm_crop.getchannel("A").getbbox()
         if abb:
@@ -523,7 +571,7 @@ def segment_disassembled_sheet(
 
     # 4. Legs
     def _slice_leg(col_idx: int) -> tuple[Image.Image, Image.Image, Image.Image]:
-        lx0, lx1 = _column_bounds(spans, col_idx, w)
+        lx0, lx1 = _column_bounds(spans, col_idx, w, clean_im)
         leg_crop = clean_im.crop((lx0, 0, lx1, h))
         lbb = leg_crop.getchannel("A").getbbox()
         if lbb:
@@ -1059,6 +1107,7 @@ def convert_image_bytes(
     neck_bridge: bool = True,
     hip_fill: bool = True,
     width_scale: float = 1.0,
+    part_scales: dict[str, Any] | None = None,
     include_previews: bool = True,
     include_parts: bool = True,
 ) -> dict[str, Any]:
@@ -1096,6 +1145,7 @@ def convert_image_bytes(
         ("FootB",),
     ]
     cropped_parts: dict[str, Image.Image] = {}
+    chain_x_centers: dict[str, float] = {}
     for chain in horizontal_chains:
         chain_bbs: dict[str, tuple[int, int, int, int] | None] = {
             k: _solid_bbox(raw_parts[k], 20) for k in chain
@@ -1114,8 +1164,12 @@ def convert_image_bytes(
                 x0 = max(0, min(union_x0, p_img.width - 1))
                 x1 = min(p_img.width, max(union_x1, x0 + 1))
                 p_img = p_img.crop((x0, bb[1], x1, bb[3]))
+                chain_x_centers[k] = (x0 + x1) / 2.0
             elif bb:
                 p_img = p_img.crop(bb)
+                chain_x_centers[k] = (bb[0] + bb[2]) / 2.0
+            else:
+                chain_x_centers[k] = p_img.width / 2.0
             cropped_parts[k] = p_img
 
     raw_head_h = cropped_parts["Head"].height
@@ -1147,9 +1201,31 @@ def convert_image_bytes(
     final_parts: dict[str, Image.Image] = {}
     for k in LIVING_PART_NAMES:
         p_img = cropped_parts[k]
-        tw = max(4, round(p_img.width * global_scale * width_scale))
-        th = max(4, round(p_img.height * global_scale))
-        if res_mode != "native" or abs(width_scale - 1.0) > 1e-3:
+        pw_mul, ph_mul = 1.0, 1.0
+        if part_scales and k in part_scales:
+            ps = part_scales[k]
+            if isinstance(ps, (int, float)):
+                pw_mul = ph_mul = float(ps)
+            elif isinstance(ps, dict):
+                try:
+                    pw_mul = float(ps.get("w", 1.0))
+                except Exception:
+                    pw_mul = 1.0
+                try:
+                    ph_mul = float(ps.get("h", 1.0))
+                except Exception:
+                    ph_mul = 1.0
+        pw_mul = max(0.5, min(2.0, pw_mul))
+        ph_mul = max(0.5, min(2.0, ph_mul))
+
+        tw = max(4, round(p_img.width * global_scale * width_scale * pw_mul))
+        th = max(4, round(p_img.height * global_scale * ph_mul))
+        if (
+            res_mode != "native"
+            or abs(width_scale - 1.0) > 1e-3
+            or abs(pw_mul - 1.0) > 1e-3
+            or abs(ph_mul - 1.0) > 1e-3
+        ):
             p_img = p_img.resize((tw, th), res_filter)
         if crisp_alpha:
             p_img = binarize_alpha(p_img)
@@ -1160,6 +1236,24 @@ def convert_image_bytes(
     if hip_fill:
         apply_smart_hip_underfill(final_parts)
     apply_limb_joint_bridge(final_parts)
+
+    # Compensate Melon Playground's built-in forward ankle offset (+0.03m) on BOTH FootF and FootB
+    # so both feet land at their exact original horizontal position under LowerLegF / LowerLegB.
+    unity_ankle_dx = 0.03 * global_ppu
+    for shin_k, foot_k in (("LowerLegF", "FootF"), ("LowerLegB", "FootB")):
+        if shin_k in chain_x_centers and foot_k in chain_x_centers:
+            orig_dx = (chain_x_centers[foot_k] - chain_x_centers[shin_k]) * global_scale * width_scale
+            err_px = round(unity_ankle_dx - orig_dx)
+            err_px = max(-14, min(14, err_px))
+            if err_px != 0:
+                f_im = final_parts[foot_k]
+                pad = abs(err_px) * 2
+                padded = Image.new("RGBA", (f_im.width + pad, f_im.height), (0, 0, 0, 0))
+                # err_px > 0: Unity shifts foot too far right -> pad RIGHT to pull shoe pixels left
+                # err_px < 0: Unity shifts foot too far left  -> pad LEFT to push shoe pixels right
+                paste_x = 0 if err_px > 0 else pad
+                padded.paste(f_im, (paste_x, 0))
+                final_parts[foot_k] = padded
 
     flesh_parts, bone_parts = generate_anatomy_layers(final_parts)
     icon_bytes = generate_mod_icon(final_parts["Head"])

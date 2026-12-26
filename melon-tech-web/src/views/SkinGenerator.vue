@@ -106,6 +106,123 @@
                 <el-slider v-model="opts.width_scale" :min="0.75" :max="1.45" :step="0.05" />
               </el-form-item>
 
+              <!-- 自主调节任意部位大小 -->
+              <el-collapse v-model="partPanelOpen" class="part-scale-collapse">
+                <el-collapse-item name="parts">
+                  <template #title>
+                    <div class="part-collapse-title">
+                      <span class="part-collapse-label">部位大小微调（单部位 / 联动）</span>
+                      <div class="part-collapse-right">
+                        <el-tag v-if="modifiedPartEntries.length" size="small" type="warning" effect="plain">
+                          已调 {{ modifiedPartEntries.length }} 项
+                        </el-tag>
+                        <span class="expand-hint">
+                          {{ partPanelOpen.includes('parts') ? '点击收起' : '点击展开' }}
+                        </span>
+                      </div>
+                    </div>
+                  </template>
+
+                  <div class="part-scale-body">
+                    <div class="part-select-row">
+                      <el-select v-model="selectedPartTarget" size="small" style="flex: 1">
+                        <el-option-group label="快捷联动分组">
+                          <el-option
+                            v-for="g in partGroups"
+                            :key="g.value"
+                            :label="g.label"
+                            :value="g.value"
+                          />
+                        </el-option-group>
+                        <el-option-group label="单个精确部位 (14 部件)">
+                          <el-option
+                            v-for="p in singlePartOptions"
+                            :key="p.value"
+                            :label="p.label"
+                            :value="p.value"
+                          />
+                        </el-option-group>
+                      </el-select>
+                      <el-button size="small" text type="primary" @click="resetCurrentTarget">
+                        重置当前
+                      </el-button>
+                    </div>
+
+                    <div class="part-slider-item">
+                      <div class="slider-head">
+                        <span>整体缩放</span>
+                        <span class="slider-val">{{ currentUniformScale.toFixed(2) }}×</span>
+                      </div>
+                      <el-slider
+                        :model-value="currentUniformScale"
+                        :min="0.5"
+                        :max="2.0"
+                        :step="0.05"
+                        size="small"
+                        @update:model-value="onUniformScaleChange"
+                      />
+                    </div>
+
+                    <el-row :gutter="10">
+                      <el-col :span="12">
+                        <div class="part-slider-item">
+                          <div class="slider-head">
+                            <span>宽度 (W)</span>
+                            <span class="slider-val">{{ currentPartScale.w.toFixed(2) }}×</span>
+                          </div>
+                          <el-slider
+                            :model-value="currentPartScale.w"
+                            :min="0.5"
+                            :max="2.0"
+                            :step="0.05"
+                            size="small"
+                            @update:model-value="(v: number | number[]) => setTargetAxis('w', Number(v))"
+                          />
+                        </div>
+                      </el-col>
+                      <el-col :span="12">
+                        <div class="part-slider-item">
+                          <div class="slider-head">
+                            <span>高度 (H)</span>
+                            <span class="slider-val">{{ currentPartScale.h.toFixed(2) }}×</span>
+                          </div>
+                          <el-slider
+                            :model-value="currentPartScale.h"
+                            :min="0.5"
+                            :max="2.0"
+                            :step="0.05"
+                            size="small"
+                            @update:model-value="(v: number | number[]) => setTargetAxis('h', Number(v))"
+                          />
+                        </div>
+                      </el-col>
+                    </el-row>
+
+                    <div v-if="modifiedPartEntries.length" class="modified-tags-wrap">
+                      <div class="modified-tags-head">
+                        <span>已调整部位：</span>
+                        <el-button size="small" text type="danger" @click="resetAllPartScales">
+                          全部还原
+                        </el-button>
+                      </div>
+                      <div class="modified-tags">
+                        <el-tag
+                          v-for="item in modifiedPartEntries"
+                          :key="item.key"
+                          size="small"
+                          closable
+                          type="info"
+                          @click="selectedPartTarget = item.key"
+                          @close="clearPartScale(item.key)"
+                        >
+                          {{ item.label }} {{ item.text }}
+                        </el-tag>
+                      </div>
+                    </div>
+                  </div>
+                </el-collapse-item>
+              </el-collapse>
+
               <el-form-item label="血液颜色 (Blood Color)">
                 <div class="blood-row">
                   <button
@@ -344,6 +461,7 @@ import { UploadFilled, Download, MagicStick, CopyDocument } from '@element-plus/
 import {
   convertImageToSkin,
   getSkinTemplateUrl,
+  type PartScaleValue,
   type SkinConvertOptions,
   type SkinConvertResponse,
 } from '../api/skin'
@@ -386,6 +504,102 @@ const opts = reactive<SkinConvertOptions>({
   neck_bridge: true,
   hip_fill: true,
 })
+
+// 部位大小微调状态
+const partPanelOpen = ref<string[]>([])
+const selectedPartTarget = ref<string>('Head')
+const partScales = reactive<Record<string, PartScaleValue>>({})
+
+const partGroups: { value: string; label: string; keys: string[] }[] = [
+  { value: 'group:torso', label: '整个躯干（上/中/下躯干）', keys: ['UpperBody', 'MiddleBody', 'LowerBody'] },
+  { value: 'group:arms', label: '双臂整体（前/后上臂与手臂）', keys: ['ArmF', 'HandF', 'ArmB', 'HandB'] },
+  { value: 'group:legs', label: '双腿整体（前/后大腿与小腿）', keys: ['LegF', 'LowerLegF', 'LegB', 'LowerLegB'] },
+  { value: 'group:feet', label: '双脚整体（前/后脚）', keys: ['FootF', 'FootB'] },
+]
+
+const singlePartOptions: { value: string; label: string }[] = [
+  { value: 'Head', label: '头部 (Head)' },
+  { value: 'UpperBody', label: '上躯干 (UpperBody)' },
+  { value: 'MiddleBody', label: '中躯干 (MiddleBody)' },
+  { value: 'LowerBody', label: '下躯干 (LowerBody)' },
+  { value: 'ArmF', label: '前上臂 (ArmF)' },
+  { value: 'HandF', label: '前手臂 (HandF)' },
+  { value: 'ArmB', label: '后上臂 (ArmB)' },
+  { value: 'HandB', label: '后手臂 (HandB)' },
+  { value: 'LegF', label: '前大腿 (LegF)' },
+  { value: 'LowerLegF', label: '前小腿 (LowerLegF)' },
+  { value: 'FootF', label: '前脚 (FootF)' },
+  { value: 'LegB', label: '后大腿 (LegB)' },
+  { value: 'LowerLegB', label: '后小腿 (LowerLegB)' },
+  { value: 'FootB', label: '后脚 (FootB)' },
+]
+
+const partLabelMap: Record<string, string> = Object.fromEntries(
+  singlePartOptions.map((p) => [p.value, p.label.split(' ')[0] || p.value])
+)
+
+function resolveTargetKeys(target: string): string[] {
+  const grp = partGroups.find((g) => g.value === target)
+  return grp ? grp.keys : [target]
+}
+
+const currentPartScale = computed<PartScaleValue>(() => {
+  const keys = resolveTargetKeys(selectedPartTarget.value)
+  const first = partScales[keys[0] || 'Head']
+  return first ? { w: first.w, h: first.h } : { w: 1.0, h: 1.0 }
+})
+
+const currentUniformScale = computed<number>(() => {
+  const cur = currentPartScale.value
+  return Number(((cur.w + cur.h) / 2).toFixed(2))
+})
+
+function applyScaleToKeys(keys: string[], w: number, h: number) {
+  const cw = Number(Math.max(0.5, Math.min(2.0, w)).toFixed(2))
+  const ch = Number(Math.max(0.5, Math.min(2.0, h)).toFixed(2))
+  for (const k of keys) {
+    if (Math.abs(cw - 1.0) < 0.005 && Math.abs(ch - 1.0) < 0.005) {
+      delete partScales[k]
+    } else {
+      partScales[k] = { w: cw, h: ch }
+    }
+  }
+}
+
+function onUniformScaleChange(val: number | number[]) {
+  const v = Number(val)
+  applyScaleToKeys(resolveTargetKeys(selectedPartTarget.value), v, v)
+}
+
+function setTargetAxis(axis: 'w' | 'h', val: number) {
+  const keys = resolveTargetKeys(selectedPartTarget.value)
+  const cur = currentPartScale.value
+  applyScaleToKeys(keys, axis === 'w' ? val : cur.w, axis === 'h' ? val : cur.h)
+}
+
+function resetCurrentTarget() {
+  for (const k of resolveTargetKeys(selectedPartTarget.value)) {
+    delete partScales[k]
+  }
+}
+
+function clearPartScale(key: string) {
+  delete partScales[key]
+}
+
+function resetAllPartScales() {
+  for (const k of Object.keys(partScales)) {
+    delete partScales[k]
+  }
+}
+
+const modifiedPartEntries = computed(() =>
+  Object.entries(partScales).map(([key, val]) => ({
+    key,
+    label: partLabelMap[key] || key,
+    text: Math.abs(val.w - val.h) < 0.005 ? `${val.w.toFixed(2)}×` : `${val.w.toFixed(2)}×${val.h.toFixed(2)}`,
+  }))
+)
 
 const bloodSwatches = [
   { label: '红色', hex: '#d91f1f' },
@@ -502,6 +716,7 @@ async function runConvert() {
       ...opts,
       name: opts.name.trim() || 'Custom Character',
       blood_color: opts.blood_color || '#d91f1f',
+      part_scales: Object.keys(partScales).length ? { ...partScales } : undefined,
     })
     result.value = res
     ElMessage.success('皮肤转换成功！')
@@ -710,6 +925,105 @@ function formatBytes(bytes: number): string {
   grid-template-columns: 1fr 1fr;
   gap: 4px 12px;
   width: 100%;
+}
+
+.part-scale-collapse {
+  margin-bottom: 14px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--el-border-color-lighter);
+}
+
+.part-scale-collapse :deep(.el-collapse-item__header) {
+  padding: 0 12px;
+  height: 40px;
+  background: var(--el-fill-color-lighter);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.part-scale-collapse :deep(.el-collapse-item__wrap) {
+  border-bottom: none;
+}
+
+.part-scale-collapse :deep(.el-collapse-item__content) {
+  padding: 12px;
+}
+
+.part-collapse-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding-right: 6px;
+}
+
+.part-collapse-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.part-collapse-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.expand-hint {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-color-primary);
+}
+
+.part-select-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.part-slider-item {
+  margin-bottom: 4px;
+}
+
+.slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.slider-val {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.modified-tags-wrap {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+
+.modified-tags-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 6px;
+}
+
+.modified-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modified-tags :deep(.el-tag) {
+  cursor: pointer;
 }
 
 .action-buttons {

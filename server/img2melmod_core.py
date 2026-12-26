@@ -1076,17 +1076,21 @@ def convert_image_bytes(
     if flip_horizontal:
         raw_parts = {k: v.transpose(Image.Transpose.FLIP_LEFT_RIGHT) for k, v in raw_parts.items()}
 
-    # Unified Global-Scale Resample (true to real relative sizes in the input image)
+    # Unified Global-Scale Resample (true to real relative sizes & horizontal alignment)
     res_filter = Image.Resampling.NEAREST if pixel_art_nearest else Image.Resampling.LANCZOS
-    torso_keys = {"UpperBody", "MiddleBody", "LowerBody"}
 
+    # Keep each vertical chain (Torso, ArmF/HandF, ArmB/HandB, LegF/LowerLegF/FootF, LegB/LowerLegB/FootB)
+    # in its own shared horizontal coordinate frame from the input image (only tight-crop vertically for non-Head),
+    # so asymmetric sleeves/pauldrons/boots never shift out of alignment.
     cropped_parts: dict[str, Image.Image] = {}
     for k in LIVING_PART_NAMES:
         p_img = raw_parts[k]
-        if k not in torso_keys:
-            bb = _solid_bbox(p_img, 20)
-            if bb:
+        bb = _solid_bbox(p_img, 20)
+        if bb:
+            if k == "Head":
                 p_img = p_img.crop(bb)
+            else:
+                p_img = p_img.crop((0, bb[1], p_img.width, bb[3]))
         cropped_parts[k] = p_img
 
     raw_head_h = cropped_parts["Head"].height

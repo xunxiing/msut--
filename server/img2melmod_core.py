@@ -698,18 +698,20 @@ def apply_smart_hip_underfill(parts: dict[str, Image.Image]) -> None:
 
 
 def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
-    """Extend upper/lower limb joint faces across elbow & knee gaps to eliminate visible seams."""
+    """Extend upper/lower limb joint faces across elbow, knee, and ankle gaps to eliminate visible seams."""
     pairs = [
-        ("ArmF", "HandF"),
-        ("ArmB", "HandB"),
-        ("LegF", "LowerLegF"),
-        ("LegB", "LowerLegB"),
+        ("ArmF", "HandF", 0.08, 0.08),
+        ("ArmB", "HandB", 0.08, 0.08),
+        ("LegF", "LowerLegF", 0.08, 0.08),
+        ("LegB", "LowerLegB", 0.08, 0.08),
+        ("LowerLegF", "FootF", 0.06, 0.08),
+        ("LowerLegB", "FootB", 0.06, 0.08),
     ]
-    for upper_k, lower_k in pairs:
-        # 1. Extend bottom of upper limb (Arm / Leg)
+    for upper_k, lower_k, u_ratio, l_ratio in pairs:
+        # 1. Extend bottom of upper limb (Arm / Leg / LowerLeg)
         u_im = parts[upper_k]
         uw, uh = u_im.size
-        u_pad = max(2, round(uh * 0.08))
+        u_pad = max(2, round(uh * u_ratio))
         u_new = Image.new("RGBA", (uw, uh + u_pad), (0, 0, 0, 0))
         u_new.paste(u_im, (0, 0))
         upix = u_new.load()
@@ -727,10 +729,10 @@ def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
                     upix[x, y] = (col[0], col[1], col[2], 255)
         parts[upper_k] = u_new
 
-        # 2. Extend top of lower limb (Hand / LowerLeg)
+        # 2. Extend top of lower limb (Hand / LowerLeg / Foot)
         l_im = parts[lower_k]
         lw, lh = l_im.size
-        l_pad = max(2, round(lh * 0.08))
+        l_pad = max(1, round(lh * l_ratio))
         l_new = Image.new("RGBA", (lw, lh + l_pad), (0, 0, 0, 0))
         l_new.paste(l_im, (0, l_pad))
         lpix = l_new.load()
@@ -854,7 +856,7 @@ def _draw_figure_on_canvas(
     y_lb = y_mb + s["MiddleBody"].height
     y_leg = y_lb + s["LowerBody"].height - max(1, int(s["LowerBody"].height * 0.08))
     y_lleg = y_leg + s["LegF"].height - max(1, int(s["LegF"].height * 0.12))
-    y_foot = y_lleg + s["LowerLegF"].height - max(1, int(s["FootF"].height * 0.10))
+    y_foot = y_lleg + s["LowerLegF"].height - max(1, int(s["LowerLegF"].height * 0.06) + int(s["FootF"].height * 0.08))
 
     y_arm = y_ub + int(s["UpperBody"].height * 0.12)
     y_hand = y_arm + s["ArmF"].height - max(1, int(s["ArmF"].height * 0.12))
@@ -1079,19 +1081,42 @@ def convert_image_bytes(
     # Unified Global-Scale Resample (true to real relative sizes & horizontal alignment)
     res_filter = Image.Resampling.NEAREST if pixel_art_nearest else Image.Resampling.LANCZOS
 
-    # Keep each vertical chain (Torso, ArmF/HandF, ArmB/HandB, LegF/LowerLegF/FootF, LegB/LowerLegB/FootB)
-    # in its own shared horizontal coordinate frame from the input image (only tight-crop vertically for non-Head),
-    # so asymmetric sleeves/pauldrons/boots never shift out of alignment.
+    # Keep each vertical chain in its own shared horizontal coordinate frame (union X-bounds),
+    # while cropping FootF/FootB independently on X. Melon Playground's ragdoll rig offsets Foot
+    # forward (+X) relative to LowerLeg so the heel aligns with the back of the calf; keeping the
+    # toe's empty overhang inside Leg/LowerLeg would shift the shin left and push the foot right.
+    horizontal_chains = [
+        ("Head",),
+        ("UpperBody", "MiddleBody", "LowerBody"),
+        ("ArmF", "HandF"),
+        ("ArmB", "HandB"),
+        ("LegF", "LowerLegF"),
+        ("LegB", "LowerLegB"),
+        ("FootF",),
+        ("FootB",),
+    ]
     cropped_parts: dict[str, Image.Image] = {}
-    for k in LIVING_PART_NAMES:
-        p_img = raw_parts[k]
-        bb = _solid_bbox(p_img, 20)
-        if bb:
-            if k == "Head":
+    for chain in horizontal_chains:
+        chain_bbs: dict[str, tuple[int, int, int, int] | None] = {
+            k: _solid_bbox(raw_parts[k], 20) for k in chain
+        }
+        valid_bbs = [bb for bb in chain_bbs.values() if bb is not None]
+        if valid_bbs:
+            union_x0 = min(bb[0] for bb in valid_bbs)
+            union_x1 = max(bb[2] for bb in valid_bbs)
+        else:
+            union_x0, union_x1 = 0, 0
+
+        for k in chain:
+            p_img = raw_parts[k]
+            bb = chain_bbs[k]
+            if bb and union_x1 > union_x0:
+                x0 = max(0, min(union_x0, p_img.width - 1))
+                x1 = min(p_img.width, max(union_x1, x0 + 1))
+                p_img = p_img.crop((x0, bb[1], x1, bb[3]))
+            elif bb:
                 p_img = p_img.crop(bb)
-            else:
-                p_img = p_img.crop((0, bb[1], p_img.width, bb[3]))
-        cropped_parts[k] = p_img
+            cropped_parts[k] = p_img
 
     raw_head_h = cropped_parts["Head"].height
     raw_torso_h = (

@@ -136,17 +136,82 @@ def private_ping(request: Request):
 
 @app.get("/robots.txt")
 def get_robots_txt():
+    # Fully open to all search engines & AI crawlers (Bingbot, Googlebot, Baiduspider, GPTBot,
+    # OAI-SearchBot, ClaudeBot, PerplexityBot, Applebot, Bytespider, etc.).
+    # Note: Do NOT disallow /api/ globally, because search/AI crawlers need public /api/resources
+    # and /api/tutorials JSON endpoints to render the Vue SPA pages.
     body = (
+        "User-agent: Bingbot\n"
+        "Allow: /\n\n"
+        "User-agent: Googlebot\n"
+        "Allow: /\n\n"
+        "User-agent: Baiduspider\n"
+        "Allow: /\n\n"
+        "User-agent: GPTBot\n"
+        "Allow: /\n\n"
+        "User-agent: OAI-SearchBot\n"
+        "Allow: /\n\n"
+        "User-agent: ChatGPT-User\n"
+        "Allow: /\n\n"
+        "User-agent: ClaudeBot\n"
+        "Allow: /\n\n"
+        "User-agent: PerplexityBot\n"
+        "Allow: /\n\n"
+        "User-agent: Applebot\n"
+        "Allow: /\n\n"
+        "User-agent: Bytespider\n"
+        "Allow: /\n\n"
         "User-agent: *\n"
         "Allow: /\n"
-        "Disallow: /dashboard\n"
-        "Disallow: /my/\n"
-        "Disallow: /m/my/\n"
-        "Disallow: /upload\n"
-        "Disallow: /api/\n\n"
+        "Disallow: /api/admin/\n"
+        "Disallow: /api/auth/\n"
+        "Disallow: /api/private/\n\n"
         "Sitemap: https://web.msut.top/sitemap.xml\n"
     )
     return Response(content=body, media_type="text/plain; charset=utf-8")
+
+
+@app.get("/llms.txt")
+def get_llms_txt():
+    """Structured site summary for Bing AI Performance, Copilot, ChatGPT, Claude, and Perplexity."""
+    lines = [
+        "# MSUT 甜瓜联合科技 (Melon Sandbox / Melon Playground 模组与创作社区)",
+        "",
+        "> MSUT 甜瓜联合科技 (https://web.msut.top) 是面向甜瓜游乐场（Melon Playground / Melon Sandbox）玩家的免费开源创作社区与在线工具平台，提供免费 .melsave / .melmod 模组下载、图片一键转甜瓜人皮肤生成器、芯片 DSL 代码生成器、防盗水印检测与教程百科。",
+        "",
+        "## 核心功能与页面",
+        "- [首页](https://web.msut.top/): MSUT 甜瓜联合科技主站入口",
+        "- [模组作品库](https://web.msut.top/resources): 免费下载海量甜瓜游乐场模组（.melsave / .melmod）与玩家存档",
+        "- [每日推荐](https://web.msut.top/daily): 每日精选优质甜瓜游乐场模组与作品轮播",
+        "- [图片转甜瓜人皮肤生成器](https://web.msut.top/skin): 浏览器免费在线将图片一键转换为标准 .melmod 甜瓜人皮肤模组，支持 AI 垫图、自动抠图拆件、三层解剖（皮肤/肌肉/骨骼）与单部位大小微调",
+        "- [芯片 DSL 生成器](https://web.msut.top/dsl): 用简洁代码一键生成甜瓜游乐场芯片存档 (.melsave)",
+        "- [防盗水印检测](https://web.msut.top/watermark): 检测 .melsave 存档内置数字水印与原创溯源",
+        "- [教程百科](https://web.msut.top/tutorials): 甜瓜游乐场芯片与模组开发图文教程",
+        "- [站点地图](https://web.msut.top/sitemap.xml): 全站完整索引",
+        "",
+        "## 热门模组作品",
+    ]
+    try:
+        from .db import get_connection
+        conn = get_connection()
+        cur = conn.cursor()
+        rows = cur.execute(
+            """
+            SELECT slug, title, description
+            FROM resources
+            ORDER BY download_count DESC, id DESC
+            LIMIT 30
+            """
+        ).fetchall()
+        for r in rows:
+            desc = (r["description"] or "").replace("\n", " ").strip()[:80]
+            if desc:
+                lines.append(f"- [{r['title']}](https://web.msut.top/share/{r['slug']}): {desc}")
+            else:
+                lines.append(f"- [{r['title']}](https://web.msut.top/share/{r['slug']})")
+    except Exception:
+        pass
+    return Response(content="\n".join(lines) + "\n", media_type="text/plain; charset=utf-8")
 
 
 @app.get("/sitemap.xml")
@@ -155,10 +220,11 @@ def get_sitemap_xml():
     urls = [
         {"loc": f"{base_url}/", "changefreq": "daily", "priority": "1.0"},
         {"loc": f"{base_url}/resources", "changefreq": "daily", "priority": "0.9"},
+        {"loc": f"{base_url}/daily", "changefreq": "daily", "priority": "0.9"},
+        {"loc": f"{base_url}/skin", "changefreq": "weekly", "priority": "0.9"},
         {"loc": f"{base_url}/tutorials", "changefreq": "weekly", "priority": "0.8"},
         {"loc": f"{base_url}/tutorials/library", "changefreq": "weekly", "priority": "0.8"},
         {"loc": f"{base_url}/dsl", "changefreq": "monthly", "priority": "0.7"},
-        {"loc": f"{base_url}/skin", "changefreq": "monthly", "priority": "0.8"},
         {"loc": f"{base_url}/watermark", "changefreq": "monthly", "priority": "0.7"},
         {"loc": f"{base_url}/about", "changefreq": "monthly", "priority": "0.5"},
     ]
@@ -172,6 +238,15 @@ def get_sitemap_xml():
             created = row["created_at"]
             lastmod = created.split(" ")[0] if created else None
             item = {"loc": f"{base_url}/share/{slug}", "changefreq": "weekly", "priority": "0.8"}
+            if lastmod:
+                item["lastmod"] = lastmod
+            urls.append(item)
+        cur.execute("SELECT slug, updated_at, created_at FROM tutorials ORDER BY id DESC LIMIT 1000")
+        for row in cur.fetchall():
+            slug = row["slug"]
+            ts = row["updated_at"] or row["created_at"]
+            lastmod = ts.split(" ")[0] if ts else None
+            item = {"loc": f"{base_url}/tutorials/{slug}", "changefreq": "weekly", "priority": "0.7"}
             if lastmod:
                 item["lastmod"] = lastmod
             urls.append(item)

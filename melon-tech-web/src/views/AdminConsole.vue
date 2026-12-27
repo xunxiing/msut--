@@ -123,6 +123,26 @@
                     </div>
                   </div>
                 </div>
+
+                <div class="metric-card card-today-dl clickable-card" @click="openAnalyticsTab">
+                  <div class="card-icon"><el-icon><Download /></el-icon></div>
+                  <div class="card-info">
+                    <div class="label">今日下载人数 (独立 IP) / 次数</div>
+                    <div class="value">
+                      {{ (stats.metrics.todayDownloadUniqueIps ?? 0).toLocaleString() }} 人 · {{ (stats.metrics.todayDownloads ?? 0).toLocaleString() }} 次
+                    </div>
+                  </div>
+                </div>
+
+                <div class="metric-card card-today-ip clickable-card" @click="openAnalyticsTab">
+                  <div class="card-icon"><el-icon><DataAnalysis /></el-icon></div>
+                  <div class="card-info">
+                    <div class="label">今日访问独立 IP (UV) / PV</div>
+                    <div class="value">
+                      {{ (stats.metrics.todayVisitUv ?? 0).toLocaleString() }} IP · {{ (stats.metrics.todayVisitPv ?? 0).toLocaleString() }} 次
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <!-- 系统环境状态检测面板 -->
@@ -227,7 +247,278 @@
             </div>
           </el-tab-pane>
 
-          <!-- TAB 2: 每日推荐调度 (lazy 加载) -->
+          <!-- TAB 2: 流量与下载分析 (lazy 加载) -->
+          <el-tab-pane name="analytics" lazy>
+            <template #label>
+              <span class="tab-label">
+                <el-icon><DataAnalysis /></el-icon> 流量与下载分析
+              </span>
+            </template>
+
+            <div class="analytics-panel">
+              <!-- 工具栏 -->
+              <div class="daily-toolbar">
+                <div class="toolbar-left">
+                  <span class="label">分析日期 (北京时间):</span>
+                  <el-date-picker
+                    v-model="analyticsDate"
+                    type="date"
+                    value-format="YYYY-MM-DD"
+                    placeholder="选择日期"
+                    :clearable="false"
+                    @change="loadAnalytics"
+                  />
+                  <el-radio-group v-model="analyticsDays" size="small" @change="loadAnalytics">
+                    <el-radio-button :value="7">近 7 天</el-radio-button>
+                    <el-radio-button :value="14">近 14 天</el-radio-button>
+                    <el-radio-button :value="30">近 30 天</el-radio-button>
+                  </el-radio-group>
+                </div>
+                <div class="toolbar-right">
+                  <el-button size="small" type="primary" :loading="loadingAnalytics" @click="loadAnalytics">
+                    <el-icon><Refresh /></el-icon>
+                    刷新统计
+                  </el-button>
+                </div>
+              </div>
+
+              <div v-if="loadingAnalytics && !analytics" class="loading-box">
+                <el-skeleton :rows="8" animated />
+              </div>
+
+              <div v-else-if="analytics" class="analytics-content">
+                <!-- 6 大核心实时指标 -->
+                <div class="analytics-kpi-grid">
+                  <div class="kpi-card kpi-cyan">
+                    <div class="kpi-label">当日下载人数 (独立 IP)</div>
+                    <div class="kpi-val">{{ analytics.summary.todayDownloadUniqueIps.toLocaleString() }}</div>
+                    <div class="kpi-sub">总下载 {{ analytics.summary.todayDownloads }} 次 · 登录用户 {{ analytics.summary.todayDownloadUniqueUsers }} 人</div>
+                  </div>
+
+                  <div class="kpi-card kpi-emerald">
+                    <div class="kpi-label">当日独立访问 IP (UV)</div>
+                    <div class="kpi-val">{{ analytics.summary.todayVisitUv.toLocaleString() }}</div>
+                    <div class="kpi-sub">当日接口/页面访问 {{ analytics.summary.todayVisitPv }} 次 (PV)</div>
+                  </div>
+
+                  <div class="kpi-card kpi-violet">
+                    <div class="kpi-label">当日皮肤生成器调用</div>
+                    <div class="kpi-val">{{ analytics.summary.todaySkinConverts.toLocaleString() }}</div>
+                    <div class="kpi-sub">包含转换预览与 .melmod 导出</div>
+                  </div>
+
+                  <div class="kpi-card kpi-amber">
+                    <div class="kpi-label">当日新增用户 / 作品</div>
+                    <div class="kpi-val">+{{ analytics.summary.todayNewUsers }} / +{{ analytics.summary.todayNewResources }}</div>
+                    <div class="kpi-sub">统计日期: {{ analytics.summary.date }}</div>
+                  </div>
+
+                  <div class="kpi-card kpi-blue">
+                    <div class="kpi-label">全站累计总下载量</div>
+                    <div class="kpi-val">{{ analytics.summary.totalDownloadsAllTime.toLocaleString() }}</div>
+                    <div class="kpi-sub">所有模组历史下载总和</div>
+                  </div>
+
+                  <div class="kpi-card kpi-slate">
+                    <div class="kpi-label">累计记录独立 IP 数</div>
+                    <div class="kpi-val">{{ analytics.summary.totalUniqueIpsAllTime.toLocaleString() }}</div>
+                    <div class="kpi-sub">全站访问与下载去重 IP</div>
+                  </div>
+                </div>
+
+                <!-- 24 小时分时段柱状图 -->
+                <el-card class="analytics-card" shadow="never">
+                  <template #header>
+                    <div class="card-header-flex">
+                      <span class="title">⏱️ {{ analytics.summary.date }} 分时段 (00:00 - 23:00) 数据分布</span>
+                      <el-radio-group v-model="hourlyChartMode" size="small">
+                        <el-radio-button value="downloads">下载次数 & 下载人数</el-radio-button>
+                        <el-radio-button value="visits">独立 IP (UV) & 访问量 (PV)</el-radio-button>
+                      </el-radio-group>
+                    </div>
+                  </template>
+
+                  <div class="chart-legend">
+                    <template v-if="hourlyChartMode === 'downloads'">
+                      <span class="legend-item"><i class="dot dot-cyan"></i>下载次数</span>
+                      <span class="legend-item"><i class="dot dot-emerald"></i>独立下载人数 (IP)</span>
+                    </template>
+                    <template v-else>
+                      <span class="legend-item"><i class="dot dot-blue"></i>访问量 (PV)</span>
+                      <span class="legend-item"><i class="dot dot-amber"></i>独立访问 IP (UV)</span>
+                    </template>
+                  </div>
+
+                  <div class="hourly-chart">
+                    <div
+                      v-for="item in analytics.hourly"
+                      :key="item.hour"
+                      class="hour-col"
+                      :title="`${item.label} | 下载: ${item.downloads}次 (${item.downloadIps}人) | 访问: ${item.visits} PV (${item.uniqueIps} IP)`"
+                    >
+                      <div class="bar-val-top">
+                        {{ hourlyChartMode === 'downloads' ? (item.downloads || '') : (item.uniqueIps || '') }}
+                      </div>
+                      <div class="bar-pair">
+                        <template v-if="hourlyChartMode === 'downloads'">
+                          <div
+                            class="bar bar-cyan"
+                            :style="{ height: calcBarPct(item.downloads, maxHourlyPrimary) + '%' }"
+                          ></div>
+                          <div
+                            class="bar bar-emerald"
+                            :style="{ height: calcBarPct(item.downloadIps, maxHourlyPrimary) + '%' }"
+                          ></div>
+                        </template>
+                        <template v-else>
+                          <div
+                            class="bar bar-blue"
+                            :style="{ height: calcBarPct(item.visits, maxHourlyPrimary) + '%' }"
+                          ></div>
+                          <div
+                            class="bar bar-amber"
+                            :style="{ height: calcBarPct(item.uniqueIps, maxHourlyPrimary) + '%' }"
+                          ></div>
+                        </template>
+                      </div>
+                      <div class="bar-label">{{ String(item.hour).padStart(2, '0') }}</div>
+                    </div>
+                  </div>
+                </el-card>
+
+                <!-- 近 N 天趋势图 -->
+                <el-card class="analytics-card" shadow="never">
+                  <template #header>
+                    <div class="card-header-flex">
+                      <span class="title">📈 近 {{ analyticsDays }} 天每日下载与独立访客趋势</span>
+                      <div class="chart-legend inline-legend">
+                        <span class="legend-item"><i class="dot dot-cyan"></i>每日下载次数</span>
+                        <span class="legend-item"><i class="dot dot-amber"></i>每日独立 IP (UV)</span>
+                      </div>
+                    </div>
+                  </template>
+                  <div class="trend-chart">
+                    <div
+                      v-for="d in analytics.dailyTrend"
+                      :key="d.date"
+                      class="trend-col"
+                      :class="{ 'is-selected': d.date === analytics.summary.date }"
+                      :title="`${d.date} | 下载: ${d.downloads}次 (${d.downloadIps}人) | 访客: ${d.uniqueIps} IP (${d.visits} PV) | 新增用户: ${d.newUsers} | 新增作品: ${d.newResources}`"
+                      @click="selectTrendDate(d.date)"
+                    >
+                      <div class="bar-val-top">{{ d.downloads || d.uniqueIps ? `${d.downloads}/${d.uniqueIps}` : '' }}</div>
+                      <div class="bar-pair trend-pair">
+                        <div class="bar bar-cyan" :style="{ height: calcBarPct(d.downloads, maxTrendVal) + '%' }"></div>
+                        <div class="bar bar-amber" :style="{ height: calcBarPct(d.uniqueIps, maxTrendVal) + '%' }"></div>
+                      </div>
+                      <div class="bar-label">{{ d.shortDate }}</div>
+                    </div>
+                  </div>
+                </el-card>
+
+                <!-- 热门下载 + 功能模块分布 -->
+                <div class="activity-row">
+                  <el-card class="activity-card" shadow="never">
+                    <template #header>
+                      <div class="card-header-flex">
+                        <span class="title">🔥 当日热门下载作品 Top 10</span>
+                        <el-tag size="small" type="info">{{ analytics.topDownloadedToday.length }} 项</el-tag>
+                      </div>
+                    </template>
+                    <div v-if="analytics.topDownloadedToday.length === 0" class="empty-hint">
+                      当日暂无作品下载记录
+                    </div>
+                    <div v-else class="feed-list">
+                      <div v-for="(r, idx) in analytics.topDownloadedToday" :key="r.resourceId" class="feed-item">
+                        <span class="rank-badge" :class="'rank-' + (idx + 1)">{{ idx + 1 }}</span>
+                        <img
+                          :src="r.coverUrl || '/placeholder.png'"
+                          class="mod-thumb"
+                          loading="lazy"
+                          @error="handleImgError"
+                        />
+                        <div class="feed-info">
+                          <div class="feed-name-row">
+                            <span class="feed-name">{{ r.title }}</span>
+                            <span class="feed-author">{{ r.authorName }}</span>
+                          </div>
+                          <div class="feed-sub">
+                            下载 <strong>{{ r.downloads }}</strong> 次 · 独立 IP <strong>{{ r.uniqueIps }}</strong> 人
+                          </div>
+                        </div>
+                        <el-button v-if="r.shareUrl" text size="small" @click="openExternal(r.shareUrl)">查看</el-button>
+                      </div>
+                    </div>
+                  </el-card>
+
+                  <el-card class="activity-card" shadow="never">
+                    <template #header>
+                      <div class="card-header-flex">
+                        <span class="title">🧩 当日各功能模块访问热度</span>
+                        <el-tag size="small" type="info">按请求统计</el-tag>
+                      </div>
+                    </template>
+                    <div v-if="analytics.featureBreakdownToday.length === 0" class="empty-hint">
+                      当日暂无模块访问数据
+                    </div>
+                    <div v-else class="feature-list">
+                      <div v-for="f in analytics.featureBreakdownToday" :key="f.module" class="feature-row">
+                        <div class="feature-head">
+                          <span class="feature-name">{{ f.module }}</span>
+                          <span class="feature-meta">{{ f.count }} 次 · {{ f.uniqueIps }} 独立 IP</span>
+                        </div>
+                        <div class="feature-bar-bg">
+                          <div
+                            class="feature-bar-fill"
+                            :style="{ width: calcBarPct(f.count, maxFeatureCount) + '%' }"
+                          ></div>
+                        </div>
+                      </div>
+                    </div>
+                  </el-card>
+                </div>
+
+                <!-- 活跃 IP + 最近下载流水 -->
+                <div class="activity-row">
+                  <el-card class="activity-card" shadow="never">
+                    <template #header>
+                      <div class="card-header-flex">
+                        <span class="title">🌐 当日活跃 IP 排行 Top 10</span>
+                        <el-tag size="small" type="warning">可用于排查爬虫/异常流量</el-tag>
+                      </div>
+                    </template>
+                    <el-table :data="analytics.topIpsToday" size="small" class="mini-dark-table" empty-text="当日暂无 IP 访问记录">
+                      <el-table-column prop="ip" label="客户端 IP" min-width="135" />
+                      <el-table-column prop="visits" label="访问 PV" width="82" align="center" />
+                      <el-table-column prop="downloads" label="下载次" width="76" align="center" />
+                      <el-table-column label="最近活跃" width="90" align="right">
+                        <template #default="{ row }">{{ (row.lastSeen || '').slice(11, 19) }}</template>
+                      </el-table-column>
+                    </el-table>
+                  </el-card>
+
+                  <el-card class="activity-card" shadow="never">
+                    <template #header>
+                      <div class="card-header-flex">
+                        <span class="title">⚡ 最近实时下载流水</span>
+                        <el-tag size="small" type="success">最新 15 条</el-tag>
+                      </div>
+                    </template>
+                    <el-table :data="analytics.recentDownloads" size="small" class="mini-dark-table" empty-text="暂无下载记录">
+                      <el-table-column prop="resourceTitle" label="作品" min-width="120" show-overflow-tooltip />
+                      <el-table-column prop="username" label="用户" width="84" show-overflow-tooltip />
+                      <el-table-column prop="ip" label="IP" width="120" show-overflow-tooltip />
+                      <el-table-column label="时间" width="106" align="right">
+                        <template #default="{ row }">{{ (row.createdAt || '').slice(5, 16) }}</template>
+                      </el-table-column>
+                    </el-table>
+                  </el-card>
+                </div>
+              </div>
+            </div>
+          </el-tab-pane>
+
+          <!-- TAB 3: 每日推荐调度 (lazy 加载) -->
           <el-tab-pane name="daily" lazy>
             <template #label>
               <span class="tab-label">
@@ -661,6 +952,8 @@ import {
   SwitchButton,
   Box,
   Setting,
+  Download,
+  DataAnalysis,
 } from '@element-plus/icons-vue'
 import {
   getAdminToken,
@@ -668,6 +961,7 @@ import {
   adminLogin,
   adminCheck,
   fetchAdminStats,
+  fetchAdminAnalytics,
   fetchAdminResources,
   deleteAdminResource,
   fetchAdminUsers,
@@ -676,6 +970,7 @@ import {
   overrideAdminDaily,
   resetAdminDaily,
   type AdminStatsResponse,
+  type AdminAnalyticsResponse,
   type AdminResourceItem,
   type AdminUserItem,
   type AdminDailyStatus,
@@ -697,8 +992,19 @@ const refreshing = ref(false)
 const loadingStats = ref(false)
 const stats = ref<AdminStatsResponse | null>(null)
 
+// Analytics
+function getBeijingToday(): string {
+  const now = new Date(Date.now() + 8 * 3600 * 1000)
+  return now.toISOString().slice(0, 10)
+}
+const analyticsDate = ref(getBeijingToday())
+const analyticsDays = ref(7)
+const loadingAnalytics = ref(false)
+const analytics = ref<AdminAnalyticsResponse | null>(null)
+const hourlyChartMode = ref<'downloads' | 'visits'>('downloads')
+
 // Daily Recommendations
-const targetDate = ref(new Date().toISOString().slice(0, 10))
+const targetDate = ref(getBeijingToday())
 const loadingDaily = ref(false)
 const savingDaily = ref(false)
 const dailyData = ref<AdminDailyStatus | null>(null)
@@ -793,6 +1099,7 @@ async function refreshAll() {
   refreshing.value = true
   try {
     if (activeTab.value === 'dashboard') await loadStats()
+    else if (activeTab.value === 'analytics') await loadAnalytics()
     else if (activeTab.value === 'daily') await loadDailyData()
     else if (activeTab.value === 'resources') await loadResources()
     else if (activeTab.value === 'users') await loadUsers()
@@ -802,11 +1109,60 @@ async function refreshAll() {
   }
 }
 
+function openAnalyticsTab() {
+  activeTab.value = 'analytics'
+  if (!analytics.value) loadAnalytics()
+}
+
 function onTabChange(tab: any) {
   if (tab === 'dashboard' && !stats.value) loadStats()
+  else if (tab === 'analytics' && !analytics.value) loadAnalytics()
   else if (tab === 'daily' && !dailyData.value) loadDailyData()
   else if (tab === 'resources' && resItems.value.length === 0) loadResources(1)
   else if (tab === 'users' && userItems.value.length === 0) loadUsers(1)
+}
+
+// Analytics loader & chart helpers
+async function loadAnalytics() {
+  loadingAnalytics.value = true
+  try {
+    analytics.value = await fetchAdminAnalytics({
+      date: analyticsDate.value,
+      days: analyticsDays.value,
+    })
+  } catch (err: any) {
+    ElMessage.error(err.response?.data?.error || '加载流量与下载分析失败')
+  } finally {
+    loadingAnalytics.value = false
+  }
+}
+
+function selectTrendDate(dateStr: string) {
+  analyticsDate.value = dateStr
+  loadAnalytics()
+}
+
+const maxHourlyPrimary = computed(() => {
+  if (!analytics.value) return 1
+  if (hourlyChartMode.value === 'downloads') {
+    return Math.max(1, ...analytics.value.hourly.map(h => Math.max(h.downloads, h.downloadIps)))
+  }
+  return Math.max(1, ...analytics.value.hourly.map(h => Math.max(h.visits, h.uniqueIps)))
+})
+
+const maxTrendVal = computed(() => {
+  if (!analytics.value) return 1
+  return Math.max(1, ...analytics.value.dailyTrend.map(d => Math.max(d.downloads, d.uniqueIps)))
+})
+
+const maxFeatureCount = computed(() => {
+  if (!analytics.value || analytics.value.featureBreakdownToday.length === 0) return 1
+  return Math.max(1, ...analytics.value.featureBreakdownToday.map(f => f.count))
+})
+
+function calcBarPct(val: number, maxVal: number): number {
+  if (!val || maxVal <= 0) return 0
+  return Math.max(4, Math.round((val / maxVal) * 100))
 }
 
 // 1. 加载 Dashboard Stats
@@ -1635,5 +1991,237 @@ function openExternal(url: string) {
 
 .loading-box {
   padding: 40px;
+}
+
+/* Analytics Dashboard */
+.clickable-card {
+  cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.16s ease;
+}
+.clickable-card:hover {
+  transform: translateY(-2px);
+  border-color: #38bdf8 !important;
+}
+.card-today-dl .card-icon {
+  background: rgba(6, 182, 212, 0.18);
+  color: #22d3ee;
+}
+.card-today-ip .card-icon {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+.analytics-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.analytics-content {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.analytics-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+}
+.kpi-card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 16px 18px;
+  border-left: 4px solid #38bdf8;
+}
+.kpi-cyan { border-left-color: #22d3ee; }
+.kpi-emerald { border-left-color: #34d399; }
+.kpi-violet { border-left-color: #a78bfa; }
+.kpi-amber { border-left-color: #fbbf24; }
+.kpi-blue { border-left-color: #60a5fa; }
+.kpi-slate { border-left-color: #94a3b8; }
+
+.kpi-label {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-bottom: 6px;
+}
+.kpi-val {
+  font-size: 26px;
+  font-weight: 700;
+  color: #f8fafc;
+  line-height: 1.2;
+}
+.kpi-sub {
+  font-size: 12px;
+  color: #64748b;
+  margin-top: 6px;
+}
+
+.analytics-card {
+  background: #1e293b !important;
+  border: 1px solid #334155 !important;
+  border-radius: 12px;
+  color: #f8fafc;
+}
+.chart-legend {
+  display: flex;
+  gap: 18px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.inline-legend {
+  margin-bottom: 0;
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.dot-cyan { background: #22d3ee; }
+.dot-emerald { background: #34d399; }
+.dot-blue { background: #60a5fa; }
+.dot-amber { background: #fbbf24; }
+
+.hourly-chart,
+.trend-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 190px;
+  padding: 12px 6px 4px;
+  background: #0f172a;
+  border-radius: 10px;
+  border: 1px solid #334155;
+  overflow-x: auto;
+}
+.hour-col,
+.trend-col {
+  flex: 1 1 0;
+  min-width: 28px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.trend-col {
+  min-width: 44px;
+  cursor: pointer;
+  padding: 2px 3px;
+  border-radius: 6px;
+}
+.trend-col:hover,
+.trend-col.is-selected {
+  background: rgba(56, 189, 248, 0.12);
+}
+.bar-val-top {
+  font-size: 10px;
+  color: #94a3b8;
+  min-height: 14px;
+  white-space: nowrap;
+}
+.bar-pair {
+  width: 100%;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+}
+.trend-pair {
+  gap: 4px;
+}
+.bar {
+  width: 42%;
+  max-width: 14px;
+  border-radius: 3px 3px 0 0;
+  transition: height 0.25s ease;
+}
+.bar-cyan { background: linear-gradient(180deg, #22d3ee, #0284c7); }
+.bar-emerald { background: linear-gradient(180deg, #34d399, #059669); }
+.bar-blue { background: linear-gradient(180deg, #60a5fa, #2563eb); }
+.bar-amber { background: linear-gradient(180deg, #fbbf24, #d97706); }
+
+.bar-label {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.empty-hint {
+  padding: 28px 0;
+  text-align: center;
+  color: #64748b;
+  font-size: 13px;
+}
+.rank-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #334155;
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.rank-1 { background: #f59e0b; color: #0f172a; }
+.rank-2 { background: #94a3b8; color: #0f172a; }
+.rank-3 { background: #b45309; color: #f8fafc; }
+
+.feature-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.feature-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.feature-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+}
+.feature-name {
+  color: #f1f5f9;
+  font-weight: 600;
+}
+.feature-meta {
+  color: #94a3b8;
+  font-size: 12px;
+}
+.feature-bar-bg {
+  height: 8px;
+  background: #0f172a;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.feature-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #34d399);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.mini-dark-table {
+  --el-table-bg-color: transparent;
+  --el-table-tr-bg-color: transparent;
+  --el-table-header-bg-color: #0f172a;
+  --el-table-row-hover-bg-color: rgba(56, 189, 248, 0.08);
+  --el-table-border-color: #334155;
+  --el-table-text-color: #cbd5e1;
+  --el-table-header-text-color: #94a3b8;
 }
 </style>

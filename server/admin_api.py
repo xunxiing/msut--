@@ -126,6 +126,22 @@ def get_admin_stats(request: Request):
 
     likes_count = cur.execute("SELECT COUNT(1) FROM resource_likes").fetchone()[0]
     comments_count = cur.execute("SELECT COUNT(1) FROM resource_comments").fetchone()[0]
+    total_downloads = cur.execute("SELECT COALESCE(SUM(download_count), 0) FROM resources").fetchone()[0] or 0
+
+    today_bj = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    today_dl_row = cur.execute(
+        "SELECT COUNT(1), COUNT(DISTINCT ip) FROM download_logs WHERE date_bj = ?",
+        (today_bj,),
+    ).fetchone()
+    today_downloads = (today_dl_row[0] or 0) if today_dl_row else 0
+    today_dl_ips = (today_dl_row[1] or 0) if today_dl_row else 0
+
+    today_vis_row = cur.execute(
+        "SELECT COUNT(1), COUNT(DISTINCT ip) FROM visit_logs WHERE date_bj = ?",
+        (today_bj,),
+    ).fetchone()
+    today_visit_pv = (today_vis_row[0] or 0) if today_vis_row else 0
+    today_visit_uv = (today_vis_row[1] or 0) if today_vis_row else 0
 
     # 最近注册的 6 位用户
     recent_users_rows = cur.execute(
@@ -209,6 +225,11 @@ def get_admin_stats(request: Request):
             "filesSizeBytes": files_size,
             "likesCount": likes_count,
             "commentsCount": comments_count,
+            "totalDownloads": total_downloads,
+            "todayDownloads": today_downloads,
+            "todayDownloadUniqueIps": today_dl_ips,
+            "todayVisitPv": today_visit_pv,
+            "todayVisitUv": today_visit_uv,
         },
         "recentUsers": recent_users,
         "recentResources": recent_resources,
@@ -608,3 +629,372 @@ def admin_reset_daily(request: Request, date: str = Query(...)):
     cur.execute("DELETE FROM daily_recommendations_override WHERE date = ?", (date_str,))
     conn.commit()
     return {"ok": True, "message": f"已重置 {date_str} 为算法伪随机自然轮播"}
+
+
+def _classify_feature(path: str) -> str:
+    p = (path or "").lower()
+    if p.startswith("/api/skin"):
+        return "皮肤生成器"
+    if p.startswith("/api/resources/daily"):
+        return "每日推荐"
+    if p.startswith("/api/resources") or p.startswith("/api/files"):
+        return "模组商店"
+    if p.startswith("/api/tutorials"):
+        return "教程文档"
+    if p.startswith("/api/agent"):
+        return "AI 助手"
+    if p.startswith("/api/melsave") or p.startswith("/api/lua"):
+        return "芯片 / DSL"
+    if p.startswith("/api/watermark"):
+        return "水印检测"
+    return "其他功能"
+
+
+@router.get("/analytics")
+def get_admin_analytics(
+    request: Request,
+    date: Optional[str] = Query(default=None),
+    days: int = Query(default=7, ge=3, le=30),
+):
+    if not is_admin(request):
+        return JSONResponse(status_code=401, content={"error": "权限不足"})
+
+    bj_tz = timezone(timedelta(hours=8))
+    now_dt = datetime.now(bj_tz)
+    if date and re.match(r"^\d{4}-\d{2}-\d{2}$", date.strip()):
+        date_str = date.strip()
+        target_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=bj_tz)
+    else:
+        date_str = now_dt.strftime("%Y-%m-%d")
+        target_dt = now_dt
+
+    conn = get_connection()
+    cur = conn.cursor()
+
+    # 1. Summary for target date
+    dl_sum = cur.execute(
+        """
+        SELECT
+          COUNT(1) AS total_dl,
+          COUNT(DISTINCT ip) AS uniq_ips,
+          COUNT(DISTINCT user_id) AS uniq_users
+        FROM download_logs
+        WHERE date_bj = ?
+        """,
+        (date_str,),
+    ).fetchone()
+    today_dl = dl_sum["total_dl"] or 0
+    today_dl_ips = dl_sum["uniq_ips"] or 0
+    today_dl_users = dl_sum["uniq_users"] or 0
+
+    vis_sum = cur.execute(
+        """
+        SELECT
+          COUNT(1) AS pv,
+          COUNT(DISTINCT ip) AS uv
+        FROM visit_logs
+        WHERE date_bj = ?
+        """,
+        (date_str,),
+    ).fetchone()
+    today_pv = vis_sum["pv"] or 0
+    today_uv = vis_sum["uv"] or 0
+
+    today_skin = cur.execute(
+        """
+        SELECT COUNT(1) FROM visit_logs
+        WHERE date_bj = ? AND (path LIKE '/api/skin/convert%' OR path LIKE '/api/skin/generate%')
+        """,
+        (date_str,),
+    ).fetchone()[0] or 0
+
+    # New users & new resources on target date (convert SQLite UTC created_at to UTC+8)
+    today_new_users = cur.execute(
+        "SELECT COUNT(1) FROM users WHERE date(datetime(created_at, '+8 hours')) = ?",
+        (date_str,),
+    ).fetchone()[0] or 0
+    today_new_resources = cur.execute(
+        "SELECT COUNT(1) FROM resources WHERE date(datetime(created_at, '+8 hours')) = ?",
+        (date_str,),
+    ).fetchone()[0] or 0
+
+    total_dl_all = cur.execute("SELECT COALESCE(SUM(download_count), 0) FROM resources").fetchone()[0] or 0
+    total_uniq_ips_all = cur.execute(
+        """
+        SELECT COUNT(DISTINCT ip) FROM (
+          SELECT ip FROM visit_logs
+          UNION
+          SELECT ip FROM download_logs
+        )
+        """
+    ).fetchone()[0] or 0
+
+    # 2. 24-hour breakdown for target date
+    dl_hourly_map: dict[int, tuple[int, int]] = {}
+    for r in cur.execute(
+        """
+        SELECT hour_bj, COUNT(1) AS cnt, COUNT(DISTINCT ip) AS ips
+        FROM download_logs
+        WHERE date_bj = ?
+        GROUP BY hour_bj
+        """,
+        (date_str,),
+    ).fetchall():
+        dl_hourly_map[int(r["hour_bj"])] = (int(r["cnt"] or 0), int(r["ips"] or 0))
+
+    vis_hourly_map: dict[int, tuple[int, int]] = {}
+    for r in cur.execute(
+        """
+        SELECT hour_bj, COUNT(1) AS pv, COUNT(DISTINCT ip) AS uv
+        FROM visit_logs
+        WHERE date_bj = ?
+        GROUP BY hour_bj
+        """,
+        (date_str,),
+    ).fetchall():
+        vis_hourly_map[int(r["hour_bj"])] = (int(r["pv"] or 0), int(r["uv"] or 0))
+
+    hourly = []
+    for h in range(24):
+        dl_c, dl_i = dl_hourly_map.get(h, (0, 0))
+        v_pv, v_uv = vis_hourly_map.get(h, (0, 0))
+        hourly.append({
+            "hour": h,
+            "label": f"{h:02d}:00",
+            "downloads": dl_c,
+            "downloadIps": dl_i,
+            "visits": v_pv,
+            "uniqueIps": v_uv,
+        })
+
+    # 3. Daily trend over the last `days` days ending on `date_str`
+    date_list = [
+        (target_dt - timedelta(days=i)).strftime("%Y-%m-%d")
+        for i in range(days - 1, -1, -1)
+    ]
+    start_date = date_list[0]
+
+    dl_day_map: dict[str, tuple[int, int]] = {}
+    for r in cur.execute(
+        """
+        SELECT date_bj, COUNT(1) AS cnt, COUNT(DISTINCT ip) AS ips
+        FROM download_logs
+        WHERE date_bj >= ? AND date_bj <= ?
+        GROUP BY date_bj
+        """,
+        (start_date, date_str),
+    ).fetchall():
+        dl_day_map[r["date_bj"]] = (int(r["cnt"] or 0), int(r["ips"] or 0))
+
+    vis_day_map: dict[str, tuple[int, int]] = {}
+    for r in cur.execute(
+        """
+        SELECT date_bj, COUNT(1) AS pv, COUNT(DISTINCT ip) AS uv
+        FROM visit_logs
+        WHERE date_bj >= ? AND date_bj <= ?
+        GROUP BY date_bj
+        """,
+        (start_date, date_str),
+    ).fetchall():
+        vis_day_map[r["date_bj"]] = (int(r["pv"] or 0), int(r["uv"] or 0))
+
+    user_day_map: dict[str, int] = {}
+    for r in cur.execute(
+        """
+        SELECT date(datetime(created_at, '+8 hours')) AS d, COUNT(1) AS cnt
+        FROM users
+        WHERE date(datetime(created_at, '+8 hours')) >= ? AND date(datetime(created_at, '+8 hours')) <= ?
+        GROUP BY d
+        """,
+        (start_date, date_str),
+    ).fetchall():
+        if r["d"]:
+            user_day_map[r["d"]] = int(r["cnt"] or 0)
+
+    res_day_map: dict[str, int] = {}
+    for r in cur.execute(
+        """
+        SELECT date(datetime(created_at, '+8 hours')) AS d, COUNT(1) AS cnt
+        FROM resources
+        WHERE date(datetime(created_at, '+8 hours')) >= ? AND date(datetime(created_at, '+8 hours')) <= ?
+        GROUP BY d
+        """,
+        (start_date, date_str),
+    ).fetchall():
+        if r["d"]:
+            res_day_map[r["d"]] = int(r["cnt"] or 0)
+
+    daily_trend = []
+    for d_str in date_list:
+        dl_c, dl_i = dl_day_map.get(d_str, (0, 0))
+        v_pv, v_uv = vis_day_map.get(d_str, (0, 0))
+        daily_trend.append({
+            "date": d_str,
+            "shortDate": d_str[5:],
+            "downloads": dl_c,
+            "downloadIps": dl_i,
+            "visits": v_pv,
+            "uniqueIps": v_uv,
+            "newUsers": user_day_map.get(d_str, 0),
+            "newResources": res_day_map.get(d_str, 0),
+        })
+
+    # 4. Top 10 downloaded resources on target date
+    top_dl_rows = cur.execute(
+        """
+        SELECT
+          dl.resource_id,
+          COUNT(1) AS downloads,
+          COUNT(DISTINCT dl.ip) AS unique_ips,
+          r.slug,
+          r.title,
+          u.username AS author_name,
+          cf.url_path AS cover_url
+        FROM download_logs dl
+        LEFT JOIN resources r ON r.id = dl.resource_id
+        LEFT JOIN users u ON u.id = r.created_by
+        LEFT JOIN resource_files cf ON cf.id = r.cover_file_id
+        WHERE dl.date_bj = ? AND dl.resource_id IS NOT NULL
+        GROUP BY dl.resource_id
+        ORDER BY downloads DESC, unique_ips DESC
+        LIMIT 10
+        """,
+        (date_str,),
+    ).fetchall()
+    top_downloaded = [
+        {
+            "resourceId": r["resource_id"],
+            "slug": r["slug"] or "",
+            "title": r["title"] or f"作品 #{r['resource_id']}",
+            "authorName": r["author_name"] or "已注销",
+            "coverUrl": r["cover_url"] or "",
+            "downloads": int(r["downloads"] or 0),
+            "uniqueIps": int(r["unique_ips"] or 0),
+            "shareUrl": _share_url(r["slug"]) if r["slug"] else "",
+        }
+        for r in top_dl_rows
+    ]
+
+    # 5. Feature module breakdown on target date
+    feat_counts: dict[str, int] = {}
+    feat_ips: dict[str, set[str]] = {}
+    for r in cur.execute(
+        "SELECT path, ip FROM visit_logs WHERE date_bj = ?",
+        (date_str,),
+    ).fetchall():
+        mod = _classify_feature(r["path"])
+        feat_counts[mod] = feat_counts.get(mod, 0) + 1
+        feat_ips.setdefault(mod, set()).add(r["ip"])
+    feature_breakdown = sorted(
+        [
+            {"module": mod, "count": cnt, "uniqueIps": len(feat_ips.get(mod, set()))}
+            for mod, cnt in feat_counts.items()
+        ],
+        key=lambda x: x["count"],
+        reverse=True,
+    )
+
+    # 6. Top 10 active IPs on target date
+    ip_stats: dict[str, dict] = {}
+    for r in cur.execute(
+        """
+        SELECT ip, COUNT(1) AS visits, MAX(created_at) AS last_seen
+        FROM visit_logs
+        WHERE date_bj = ?
+        GROUP BY ip
+        ORDER BY visits DESC
+        LIMIT 25
+        """,
+        (date_str,),
+    ).fetchall():
+        ip_stats[r["ip"]] = {
+            "ip": r["ip"],
+            "visits": int(r["visits"] or 0),
+            "downloads": 0,
+            "lastSeen": r["last_seen"] or "",
+        }
+    for r in cur.execute(
+        """
+        SELECT ip, COUNT(1) AS downloads, MAX(created_at) AS last_seen
+        FROM download_logs
+        WHERE date_bj = ?
+        GROUP BY ip
+        ORDER BY downloads DESC
+        LIMIT 25
+        """,
+        (date_str,),
+    ).fetchall():
+        entry = ip_stats.get(r["ip"])
+        if entry:
+            entry["downloads"] = int(r["downloads"] or 0)
+            if (r["last_seen"] or "") > entry["lastSeen"]:
+                entry["lastSeen"] = r["last_seen"] or ""
+        else:
+            ip_stats[r["ip"]] = {
+                "ip": r["ip"],
+                "visits": 0,
+                "downloads": int(r["downloads"] or 0),
+                "lastSeen": r["last_seen"] or "",
+            }
+    top_ips = sorted(
+        ip_stats.values(),
+        key=lambda x: (x["downloads"] * 3 + x["visits"]),
+        reverse=True,
+    )[:10]
+
+    # 7. Recent 15 download events
+    recent_dl_rows = cur.execute(
+        """
+        SELECT
+          dl.id,
+          dl.resource_id,
+          dl.ip,
+          dl.created_at,
+          r.title AS resource_title,
+          rf.original_name AS file_name,
+          u.username AS username
+        FROM download_logs dl
+        LEFT JOIN resources r ON r.id = dl.resource_id
+        LEFT JOIN resource_files rf ON rf.id = dl.file_id
+        LEFT JOIN users u ON u.id = dl.user_id
+        WHERE dl.date_bj <= ?
+        ORDER BY dl.id DESC
+        LIMIT 15
+        """,
+        (date_str,),
+    ).fetchall()
+    recent_downloads = [
+        {
+            "id": r["id"],
+            "resourceId": r["resource_id"],
+            "resourceTitle": r["resource_title"] or f"作品 #{r['resource_id'] or '?'}",
+            "fileName": r["file_name"] or "未知文件",
+            "ip": r["ip"],
+            "username": r["username"] or "游客",
+            "createdAt": r["created_at"],
+        }
+        for r in recent_dl_rows
+    ]
+
+    return {
+        "ok": True,
+        "summary": {
+            "date": date_str,
+            "todayDownloads": today_dl,
+            "todayDownloadUniqueIps": today_dl_ips,
+            "todayDownloadUniqueUsers": today_dl_users,
+            "todayVisitPv": today_pv,
+            "todayVisitUv": today_uv,
+            "todayNewUsers": today_new_users,
+            "todayNewResources": today_new_resources,
+            "todaySkinConverts": today_skin,
+            "totalDownloadsAllTime": total_dl_all,
+            "totalUniqueIpsAllTime": total_uniq_ips_all,
+        },
+        "hourly": hourly,
+        "dailyTrend": daily_trend,
+        "topDownloadedToday": top_downloaded,
+        "featureBreakdownToday": feature_breakdown,
+        "topIpsToday": top_ips,
+        "recentDownloads": recent_downloads,
+    }

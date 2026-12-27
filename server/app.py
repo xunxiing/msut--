@@ -79,17 +79,27 @@ def _startup():
         pass
 
 
-# Security headers / HSTS
-@app.middleware("response")
-async def security_headers(request: Request, call_next: Callable):
+# Security headers / HSTS + lightweight visit analytics
+@app.middleware("http")
+async def analytics_and_security_middleware(request: Request, call_next: Callable):
     response: Response = await call_next(request)
-    # mimic basic helmet config: HSTS enabled when https enabled
     if is_https_enabled():
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=15552000; includeSubDomains"
         )
-    # Allow static cross-origin resource loading (disable CORP akin to helmet crossOriginResourcePolicy: false)
-    # We simply do not set CORP header.
+    try:
+        if response.status_code < 500:
+            from .analytics import record_visit
+            uid = None
+            try:
+                u = get_current_user(request)
+                if u and u.get("id"):
+                    uid = int(u["id"])
+            except Exception:
+                uid = None
+            record_visit(request, user_id=uid)
+    except Exception:
+        pass
     return response
 
 

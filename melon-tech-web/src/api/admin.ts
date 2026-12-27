@@ -36,6 +36,90 @@ export type AdminMetrics = {
   filesSizeBytes: number
   likesCount: number
   commentsCount: number
+  totalDownloads?: number
+  todayDownloads?: number
+  todayDownloadUniqueIps?: number
+  todayVisitPv?: number
+  todayVisitUv?: number
+}
+
+export type AdminAnalyticsSummary = {
+  date: string
+  todayDownloads: number
+  todayDownloadUniqueIps: number
+  todayDownloadUniqueUsers: number
+  todayVisitPv: number
+  todayVisitUv: number
+  todayNewUsers: number
+  todayNewResources: number
+  todaySkinConverts: number
+  totalDownloadsAllTime: number
+  totalUniqueIpsAllTime: number
+}
+
+export type AdminHourlyStat = {
+  hour: number
+  label: string
+  downloads: number
+  downloadIps: number
+  visits: number
+  uniqueIps: number
+}
+
+export type AdminDailyTrendItem = {
+  date: string
+  shortDate: string
+  downloads: number
+  downloadIps: number
+  visits: number
+  uniqueIps: number
+  newUsers: number
+  newResources: number
+}
+
+export type AdminTopDownloadedItem = {
+  resourceId: number
+  slug: string
+  title: string
+  authorName: string
+  coverUrl: string
+  downloads: number
+  uniqueIps: number
+  shareUrl: string
+}
+
+export type AdminFeatureStat = {
+  module: string
+  count: number
+  uniqueIps: number
+}
+
+export type AdminTopIpItem = {
+  ip: string
+  visits: number
+  downloads: number
+  lastSeen: string
+}
+
+export type AdminRecentDownloadItem = {
+  id: number
+  resourceId: number | null
+  resourceTitle: string
+  fileName: string
+  ip: string
+  username: string
+  createdAt: string
+}
+
+export type AdminAnalyticsResponse = {
+  ok: boolean
+  summary: AdminAnalyticsSummary
+  hourly: AdminHourlyStat[]
+  dailyTrend: AdminDailyTrendItem[]
+  topDownloadedToday: AdminTopDownloadedItem[]
+  featureBreakdownToday: AdminFeatureStat[]
+  topIpsToday: AdminTopIpItem[]
+  recentDownloads: AdminRecentDownloadItem[]
 }
 
 export type AdminSystemInfo = {
@@ -201,5 +285,13 @@ export async function overrideAdminDaily(payload: {
 
 export async function resetAdminDaily(date: string): Promise<{ ok: boolean; message: string }> {
   const res = await adminHttp.delete("/daily/override", { params: { date } })
+  return res.data
+}
+
+export async function fetchAdminAnalytics(params?: {
+  date?: string
+  days?: number
+}): Promise<AdminAnalyticsResponse> {
+  const res = await adminHttp.get("/analytics", { params })
   return res.data
 }

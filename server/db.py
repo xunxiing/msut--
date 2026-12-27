@@ -397,6 +397,35 @@ def run_migrations(conn: Optional[sqlite3.Connection] = None) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(session_id, id);
             CREATE INDEX IF NOT EXISTS idx_agent_runs_session ON agent_runs(session_id);
+
+            -- 站点访问与下载统计日志（按北京时间日期与小时索引，用于管理面板数据分析）
+            CREATE TABLE IF NOT EXISTS download_logs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              date_bj TEXT NOT NULL,
+              hour_bj INTEGER NOT NULL,
+              file_id INTEGER,
+              resource_id INTEGER,
+              user_id INTEGER,
+              ip TEXT NOT NULL,
+              user_agent TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_download_logs_date_hour ON download_logs(date_bj, hour_bj);
+            CREATE INDEX IF NOT EXISTS idx_download_logs_date_ip ON download_logs(date_bj, ip);
+            CREATE INDEX IF NOT EXISTS idx_download_logs_date_res ON download_logs(date_bj, resource_id);
+
+            CREATE TABLE IF NOT EXISTS visit_logs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              date_bj TEXT NOT NULL,
+              hour_bj INTEGER NOT NULL,
+              ip TEXT NOT NULL,
+              path TEXT NOT NULL,
+              user_id INTEGER,
+              user_agent TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_visit_logs_date_hour ON visit_logs(date_bj, hour_bj);
+            CREATE INDEX IF NOT EXISTS idx_visit_logs_date_ip ON visit_logs(date_bj, ip);
             """
         )
         # resources: tags column for LLM auto-classification

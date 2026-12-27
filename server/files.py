@@ -2160,7 +2160,7 @@ def unlike_resource(request: Request, rid: int):
 
 
 @router.get("/api/files/{fid}/download")
-def download_file(fid: int):
+def download_file(fid: int, request: Request):
     conn = get_connection()
     cur = conn.cursor()
     row = cur.execute(
@@ -2168,11 +2168,23 @@ def download_file(fid: int):
     ).fetchone()
     if not row:
         return JSONResponse(status_code=404, content={"error": "文件不存在"})
-    # Increment download count on the parent resource
+    # Increment download count on the parent resource & log detailed download event
     try:
         if row["resource_id"]:
             cur.execute("UPDATE resources SET download_count = download_count + 1 WHERE id = ?", (row["resource_id"],))
             conn.commit()
+    except Exception:
+        pass
+    try:
+        from .analytics import record_download
+        uid = None
+        try:
+            u = get_current_user(request)
+            if u and u.get("id"):
+                uid = int(u["id"])
+        except Exception:
+            uid = None
+        record_download(request, file_id=fid, resource_id=row["resource_id"], user_id=uid)
     except Exception:
         pass
     stored = row["stored_name"]

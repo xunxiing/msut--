@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import uuid
 from collections import Counter, deque
 from typing import Any
@@ -355,6 +356,105 @@ def binarize_alpha(im: Image.Image, cutoff: int = 128) -> Image.Image:
     return out
 
 
+def _find_connected_components(
+    im: Image.Image,
+    alpha_thresh: int = 20,
+) -> tuple[list[list[int]], list[dict[str, Any]]]:
+    """8-connected component labeling on opaque pixels.
+
+    Returns (label_grid, components), where label_grid[y][x] is 0 for transparent
+    or 1..N for component id, and components[cid - 1] stores area & bounding box.
+    """
+    w, h = im.size
+    pix = im.load()
+    labels = [[0] * w for _ in range(h)]
+    components: list[dict[str, Any]] = []
+    cid = 0
+
+    for y in range(h):
+        row_lbl = labels[y]
+        for x in range(w):
+            if row_lbl[x] != 0 or pix[x, y][3] <= alpha_thresh:
+                continue
+            cid += 1
+            q: deque[tuple[int, int]] = deque([(x, y)])
+            row_lbl[x] = cid
+            area = 0
+            x0 = x1 = x
+            y0 = y1 = y
+            sum_x = 0
+            while q:
+                cx, cy = q.popleft()
+                area += 1
+                sum_x += cx
+                if cx < x0:
+                    x0 = cx
+                elif cx > x1:
+                    x1 = cx
+                if cy < y0:
+                    y0 = cy
+                elif cy > y1:
+                    y1 = cy
+                for dy in (-1, 0, 1):
+                    ny = cy + dy
+                    if ny < 0 or ny >= h:
+                        continue
+                    nrow = labels[ny]
+                    for dx in (-1, 0, 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        nx = cx + dx
+                        if 0 <= nx < w and nrow[nx] == 0 and pix[nx, ny][3] > alpha_thresh:
+                            nrow[nx] = cid
+                            q.append((nx, ny))
+            components.append({
+                "id": cid,
+                "area": area,
+                "bbox": (x0, y0, x1 + 1, y1 + 1),
+                "cx": sum_x / max(1, area),
+            })
+
+    return labels, components
+
+
+def remove_stray_components(
+    im: Image.Image,
+    *,
+    min_area: int | None = None,
+    alpha_thresh: int = 20,
+) -> Image.Image:
+    """Remove isolated tiny pixel specks / JPEG dust islands using 8-connected components.
+
+    Prevents stray 1~few pixel artifacts near a foot or limb from stretching its bounding box
+    or being merged with an adjacent body part.
+    """
+    w, h = im.size
+    if w < 8 or h < 8:
+        return im
+    if min_area is None:
+        min_area = max(16, min(80, int(w * h * 0.00008)))
+
+    labels, comps = _find_connected_components(im, alpha_thresh=alpha_thresh)
+    if not comps:
+        return im
+
+    max_area = max(c["area"] for c in comps)
+    # Never delete everything on tiny sprites
+    eff_min = min(min_area, max(1, int(max_area * 0.02)))
+    bad_ids = {c["id"] for c in comps if c["area"] < eff_min}
+    if not bad_ids:
+        return im
+
+    out = im.copy()
+    pix = out.load()
+    for y in range(h):
+        row_lbl = labels[y]
+        for x in range(w):
+            if row_lbl[x] in bad_ids:
+                pix[x, y] = (0, 0, 0, 0)
+    return out
+
+
 def sample_median_color(
     im: Image.Image,
     x0: int,
@@ -501,6 +601,92 @@ def _column_bounds(
     return x0, x1
 
 
+def _build_column_extractor(
+    clean_im: Image.Image,
+    spans: list[tuple[int, int]],
+):
+    """Build a connected-component-aware column extractor for disassembled sheets.
+
+    Assigns each 8-connected contour island to its owning column based on horizontal
+    overlap with column spans, preventing neighboring toes/sleeves or stray edge pixels
+    from leaking across column boundaries. If a single contour physically bridges 2+
+    columns, falls back to the full-height valley cut only for that bridging contour.
+    """
+    w, h = clean_im.size
+    n_cols = len(spans)
+    labels, comps = _find_connected_components(clean_im, alpha_thresh=20)
+    col_bounds = [_column_bounds(spans, i, w, clean_im) for i in range(n_cols)]
+
+    # Classify each connected component: owned by a single column index, or -1 (bridging)
+    comp_owner: dict[int, int] = {}
+    for c in comps:
+        cid = c["id"]
+        cx0, _, cx1, _ = c["bbox"]
+        cw = max(1, cx1 - cx0)
+
+        overlaps: list[tuple[int, int]] = []
+        for idx, (s0, s1) in enumerate(spans):
+            ov = max(0, min(cx1, s1) - max(cx0, s0))
+            overlaps.append((ov, idx))
+
+        # Check if this single contour significantly spans across >= 2 distinct columns
+        strong_cols = [
+            idx for ov, idx in overlaps
+            if ov >= max(6, int((spans[idx][1] - spans[idx][0]) * 0.25))
+            and ov >= max(6, int(cw * 0.15))
+        ]
+        if len(strong_cols) >= 2:
+            comp_owner[cid] = -1  # bridging contour -> clip by valley bounds
+            continue
+
+        best_ov, best_idx = max(overlaps, key=lambda t: t[0])
+        if best_ov > 0:
+            comp_owner[cid] = best_idx
+        else:
+            # Component lies in a gap between spans -> assign to nearest span center
+            ccx = c["cx"]
+            best_idx = min(
+                range(n_cols),
+                key=lambda i: abs(ccx - 0.5 * (spans[i][0] + spans[i][1])),
+            )
+            comp_owner[cid] = best_idx
+
+    src_pix = clean_im.load()
+
+    def _extract_col(col_idx: int) -> Image.Image:
+        bx0, bx1 = col_bounds[col_idx]
+        # Compute tight horizontal span covering both valley bounds and any owned component
+        ex0, ex1 = bx0, bx1
+        owned_ids: set[int] = set()
+        for c in comps:
+            cid = c["id"]
+            if comp_owner.get(cid) == col_idx:
+                owned_ids.add(cid)
+                cx0, _, cx1, _ = c["bbox"]
+                if cx0 < ex0:
+                    ex0 = cx0
+                if cx1 > ex1:
+                    ex1 = cx1
+
+        ex0 = max(0, ex0)
+        ex1 = min(w, max(ex0 + 1, ex1))
+        out = Image.new("RGBA", (ex1 - ex0, h), (0, 0, 0, 0))
+        dst_pix = out.load()
+
+        for y in range(h):
+            row_lbl = labels[y]
+            for x in range(ex0, ex1):
+                lbl = row_lbl[x]
+                if lbl == 0:
+                    continue
+                owner = comp_owner.get(lbl, -1)
+                if owner == col_idx or (owner == -1 and bx0 <= x < bx1):
+                    dst_pix[x - ex0, y] = src_pix[x, y]
+        return out
+
+    return _extract_col
+
+
 def segment_disassembled_sheet(
     clean_im: Image.Image,
     spans: list[tuple[int, int]] | None = None,
@@ -520,9 +706,10 @@ def segment_disassembled_sheet(
     else:
         idx_map = {"head": 0, "arm_l": 1, "torso": 2, "arm_r": 1, "leg_l": 3, "leg_r": 3}
 
+    extract_col = _build_column_extractor(clean_im, spans)
+
     # 1. Head
-    hx0, hx1 = _column_bounds(spans, idx_map["head"], w, clean_im)
-    head_col = clean_im.crop((hx0, 0, hx1, h))
+    head_col = extract_col(idx_map["head"])
     head_bb = head_col.getchannel("A").getbbox()
     if head_bb:
         head_col = head_col.crop(head_bb)
@@ -533,8 +720,7 @@ def segment_disassembled_sheet(
         raw_head = head_col
 
     # 2. Torso (shared horizontal coordinate frame for Upper/Middle/LowerBody)
-    tx0, tx1 = _column_bounds(spans, idx_map["torso"], w, clean_im)
-    torso_col = clean_im.crop((tx0, 0, tx1, h))
+    torso_col = extract_col(idx_map["torso"])
     t_bb = _solid_bbox(torso_col)
     if t_bb:
         torso_col = torso_col.crop(t_bb)
@@ -550,8 +736,7 @@ def segment_disassembled_sheet(
 
     # 3. Arms
     def _slice_arm(col_idx: int) -> tuple[Image.Image, Image.Image]:
-        ax0, ax1 = _column_bounds(spans, col_idx, w, clean_im)
-        arm_crop = clean_im.crop((ax0, 0, ax1, h))
+        arm_crop = extract_col(col_idx)
         abb = arm_crop.getchannel("A").getbbox()
         if abb:
             arm_crop = arm_crop.crop(abb)
@@ -571,8 +756,7 @@ def segment_disassembled_sheet(
 
     # 4. Legs
     def _slice_leg(col_idx: int) -> tuple[Image.Image, Image.Image, Image.Image]:
-        lx0, lx1 = _column_bounds(spans, col_idx, w, clean_im)
-        leg_crop = clean_im.crop((lx0, 0, lx1, h))
+        leg_crop = extract_col(col_idx)
         lbb = leg_crop.getchannel("A").getbbox()
         if lbb:
             leg_crop = leg_crop.crop(lbb)
@@ -878,6 +1062,35 @@ def generate_mod_icon(head_im: Image.Image) -> bytes:
 
 # --- Standalone Built-in Preview Renderer ---
 
+def _paste_rotated_pivot(
+    canvas: Image.Image,
+    im: Image.Image,
+    pivot_local: tuple[float, float],
+    pivot_world: tuple[float, float],
+    angle_deg: float,
+) -> None:
+    """Rotate `im` CCW by `angle_deg` and paste so `pivot_local` lands on `pivot_world`."""
+    if abs(angle_deg) < 1e-3:
+        px = round(pivot_world[0] - pivot_local[0])
+        py = round(pivot_world[1] - pivot_local[1])
+        canvas.paste(im, (px, py), im)
+        return
+
+    rot = im.rotate(angle_deg, resample=Image.Resampling.NEAREST, expand=True)
+    rad = math.radians(angle_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    vx = pivot_local[0] - im.width / 2.0
+    vy = pivot_local[1] - im.height / 2.0
+    rvx = vx * cos_a + vy * sin_a
+    rvy = -vx * sin_a + vy * cos_a
+
+    px = round(pivot_world[0] - (rot.width / 2.0 + rvx))
+    py = round(pivot_world[1] - (rot.height / 2.0 + rvy))
+    canvas.paste(rot, (px, py), rot)
+
+
 def _draw_figure_on_canvas(
     canvas: Image.Image,
     parts: dict[str, Image.Image],
@@ -886,6 +1099,7 @@ def _draw_figure_on_canvas(
     ppm: float,
     global_ppu: float | None = None,
 ) -> None:
+    """Draw the assembled character in a clear spread-out 大-shape pose so all 4 limbs are unobstructed."""
     def _scale(name: str) -> Image.Image:
         im = parts[name]
         if global_ppu and global_ppu > 0:
@@ -902,34 +1116,58 @@ def _draw_figure_on_canvas(
     y_ub = y_head + s["Head"].height
     y_mb = y_ub + s["UpperBody"].height
     y_lb = y_mb + s["MiddleBody"].height
-    y_leg = y_lb + s["LowerBody"].height - max(1, int(s["LowerBody"].height * 0.08))
-    y_lleg = y_leg + s["LegF"].height - max(1, int(s["LegF"].height * 0.12))
-    y_foot = y_lleg + s["LowerLegF"].height - max(1, int(s["LowerLegF"].height * 0.06) + int(s["FootF"].height * 0.08))
 
-    y_arm = y_ub + int(s["UpperBody"].height * 0.12)
-    y_hand = y_arm + s["ArmF"].height - max(1, int(s["ArmF"].height * 0.12))
+    # Shoulder & hip anchor points for spread-out 大-pose
+    y_shoulder = y_ub + max(4, int(s["UpperBody"].height * 0.22))
+    sh_dx = max(6, int(s["UpperBody"].width * 0.44))
+    y_hip = y_lb + s["LowerBody"].height - max(2, int(s["LowerBody"].height * 0.14))
+    hip_dx = max(4, int(s["LowerBody"].width * 0.22))
 
-    arm_dx = max(4, int(s["UpperBody"].width * 0.42))
-    leg_dx = max(1, int(s["LegF"].width * 0.12))
+    def _draw_arm(arm_k: str, hand_k: str, root_x: float, root_y: float, angle_deg: float) -> None:
+        arm_im = s[arm_k]
+        hand_im = s[hand_k]
+        rad = math.radians(angle_deg)
+        # Pivot slightly inside upper arm top so shoulder joins cleanly
+        arm_piv = (arm_im.width / 2.0, max(2.0, arm_im.height * 0.10))
+        _paste_rotated_pivot(canvas, arm_im, arm_piv, (root_x, root_y), angle_deg)
+        seg_len = arm_im.height * 0.80
+        elbow_x = root_x + seg_len * math.sin(rad)
+        elbow_y = root_y + seg_len * math.cos(rad)
+        hand_piv = (hand_im.width / 2.0, max(2.0, hand_im.height * 0.08))
+        _paste_rotated_pivot(canvas, hand_im, hand_piv, (elbow_x, elbow_y), angle_deg)
 
-    draw_plan = [
-        ("ArmB", cx - arm_dx - s["ArmB"].width // 2, y_arm),
-        ("HandB", cx - arm_dx - s["HandB"].width // 2, y_hand),
-        ("LegB", cx - leg_dx - s["LegB"].width // 2, y_leg),
-        ("LowerLegB", cx - leg_dx - s["LowerLegB"].width // 2, y_lleg),
-        ("FootB", cx - leg_dx - s["LegB"].width // 2, y_foot),
-        ("LowerBody", cx - s["LowerBody"].width // 2, y_lb),
-        ("MiddleBody", cx - s["MiddleBody"].width // 2, y_mb),
-        ("UpperBody", cx - s["UpperBody"].width // 2, y_ub),
-        ("Head", cx - s["Head"].width // 2, y_head),
-        ("LegF", cx + leg_dx - s["LegF"].width // 2, y_leg),
-        ("LowerLegF", cx + leg_dx - s["LowerLegF"].width // 2, y_lleg),
-        ("FootF", cx + leg_dx - s["LegF"].width // 2, y_foot),
-        ("ArmF", cx + arm_dx - s["ArmF"].width // 2, y_arm),
-        ("HandF", cx + arm_dx - s["HandF"].width // 2, y_hand),
-    ]
-    for name, px, py in draw_plan:
-        canvas.paste(s[name], (px, py), s[name])
+    def _draw_leg(leg_k: str, lleg_k: str, foot_k: str, root_x: float, root_y: float, angle_deg: float) -> None:
+        leg_im = s[leg_k]
+        lleg_im = s[lleg_k]
+        foot_im = s[foot_k]
+        rad = math.radians(angle_deg)
+        thigh_piv = (leg_im.width / 2.0, max(2.0, leg_im.height * 0.08))
+        _paste_rotated_pivot(canvas, leg_im, thigh_piv, (root_x, root_y), angle_deg)
+
+        thigh_len = leg_im.height * 0.84
+        knee_x = root_x + thigh_len * math.sin(rad)
+        knee_y = root_y + thigh_len * math.cos(rad)
+        shin_piv = (lleg_im.width / 2.0, max(2.0, lleg_im.height * 0.08))
+        _paste_rotated_pivot(canvas, lleg_im, shin_piv, (knee_x, knee_y), angle_deg)
+
+        shin_len = lleg_im.height * 0.86
+        ankle_x = knee_x + shin_len * math.sin(rad)
+        ankle_y = knee_y + shin_len * math.cos(rad)
+        # Align foot heel under shin axis
+        foot_piv = (min(foot_im.width * 0.38, lleg_im.width * 0.50), max(2.0, foot_im.height * 0.14))
+        _paste_rotated_pivot(canvas, foot_im, foot_piv, (ankle_x, ankle_y), angle_deg)
+
+    # Back limbs (spread left)
+    _draw_arm("ArmB", "HandB", cx - sh_dx, y_shoulder, angle_deg=-52.0)
+    _draw_leg("LegB", "LowerLegB", "FootB", cx - hip_dx, y_hip, angle_deg=-20.0)
+
+    # Core torso + head (upright center)
+    for name, py in (("LowerBody", y_lb), ("MiddleBody", y_mb), ("UpperBody", y_ub), ("Head", y_head)):
+        canvas.paste(s[name], (cx - s[name].width // 2, py), s[name])
+
+    # Front limbs (spread right)
+    _draw_leg("LegF", "LowerLegF", "FootF", cx + hip_dx, y_hip, angle_deg=20.0)
+    _draw_arm("ArmF", "HandF", cx + sh_dx, y_shoulder, angle_deg=52.0)
 
 
 def render_previews_bytes(
@@ -952,15 +1190,15 @@ def render_previews_bytes(
 
     icon_im = Image.open(io.BytesIO(icon_bytes)).resize((74, 64), Image.Resampling.NEAREST)
 
-    c1 = _make_bg(420, 620)
-    _draw_figure_on_canvas(c1, parts, cx=210, top_y=105, ppm=240.0, global_ppu=global_ppu)
+    c1 = _make_bg(520, 620)
+    _draw_figure_on_canvas(c1, parts, cx=260, top_y=95, ppm=240.0, global_ppu=global_ppu)
     c1.paste(icon_im, (16, 16), icon_im)
     prev_bytes = _png_bytes(c1.convert("RGB"))
 
-    c2 = _make_bg(720, 620)
-    _draw_figure_on_canvas(c2, parts, cx=180, top_y=105, ppm=230.0, global_ppu=global_ppu)
-    _draw_figure_on_canvas(c2, flesh_parts, cx=360, top_y=105, ppm=230.0, global_ppu=global_ppu)
-    _draw_figure_on_canvas(c2, bone_parts, cx=540, top_y=105, ppm=230.0, global_ppu=global_ppu)
+    c2 = _make_bg(920, 620)
+    _draw_figure_on_canvas(c2, parts, cx=175, top_y=105, ppm=215.0, global_ppu=global_ppu)
+    _draw_figure_on_canvas(c2, flesh_parts, cx=460, top_y=105, ppm=215.0, global_ppu=global_ppu)
+    _draw_figure_on_canvas(c2, bone_parts, cx=745, top_y=105, ppm=215.0, global_ppu=global_ppu)
     c2.paste(icon_im, (16, 16), icon_im)
     anat_bytes = _png_bytes(c2.convert("RGB"))
 
@@ -1122,6 +1360,7 @@ def convert_image_bytes(
         raw_im = raw_im.resize(new_size, Image.Resampling.LANCZOS)
 
     clean_im = remove_background(raw_im, bg_hint=bg_hint, tolerance=tolerance)
+    clean_im = remove_stray_components(clean_im)
     raw_parts, detected_mode, detected_columns = segment_character(clean_im, mode=mode)
 
     if flip_horizontal:

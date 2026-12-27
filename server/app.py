@@ -303,6 +303,16 @@ def get_admin_config_path():
     return {"adminPath": admin_path}
 
 
+@app.get("/{key_name}.txt")
+def get_indexnow_key_file(key_name: str):
+    """Serve the IndexNow ownership verification file at https://web.msut.top/<key>.txt."""
+    from .indexnow import get_indexnow_key
+    expected = get_indexnow_key()
+    if key_name == expected:
+        return Response(content=expected, media_type="text/plain; charset=utf-8")
+    return Response(content="Not Found", status_code=404, media_type="text/plain; charset=utf-8")
+
+
 class SPAStaticFiles(StaticFiles):
     """StaticFiles subclass that falls back to index.html with dynamic runtime config injection."""
 

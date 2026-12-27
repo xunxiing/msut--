@@ -998,3 +998,18 @@ def get_admin_analytics(
         "topIpsToday": top_ips,
         "recentDownloads": recent_downloads,
     }
+
+
+@router.post("/seo/indexnow")
+def admin_push_indexnow(request: Request):
+    """One-click push all site URLs (resources, tutorials, core pages) to Bing / IndexNow."""
+    if not is_admin(request):
+        return JSONResponse(status_code=401, content={"error": "权限不足"})
+
+    from .indexnow import collect_all_site_urls, submit_indexnow_urls
+
+    urls = collect_all_site_urls()
+    res = submit_indexnow_urls(urls)
+    if not res.get("ok"):
+        return JSONResponse(status_code=502, content={"error": res.get("error") or "IndexNow 推送失败", **res})
+    return res

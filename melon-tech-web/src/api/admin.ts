@@ -295,3 +295,14 @@ export async function fetchAdminAnalytics(params?: {
   const res = await adminHttp.get("/analytics", { params })
   return res.data
 }
+
+export async function pushAdminIndexNow(): Promise<{
+  ok: boolean
+  statusCode: number
+  submittedCount: number
+  keyLocation: string
+  message: string
+}> {
+  const res = await adminHttp.post("/seo/indexnow")
+  return res.data
+}

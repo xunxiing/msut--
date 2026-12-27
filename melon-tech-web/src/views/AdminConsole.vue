@@ -150,7 +150,18 @@
                 <template #header>
                   <div class="card-header-flex">
                     <span class="title">⚡ 系统环境与核心服务监测</span>
-                    <el-tag size="small" type="success">服务运行正常</el-tag>
+                    <div class="header-actions-inline">
+                      <el-button
+                        size="small"
+                        type="primary"
+                        plain
+                        :loading="pushingIndexNow"
+                        @click="handlePushIndexNow"
+                      >
+                        🚀 一键推送全站到 Bing (IndexNow)
+                      </el-button>
+                      <el-tag size="small" type="success">服务运行正常</el-tag>
+                    </div>
                   </div>
                 </template>
                 <div class="health-grid">
@@ -962,6 +973,7 @@ import {
   adminCheck,
   fetchAdminStats,
   fetchAdminAnalytics,
+  pushAdminIndexNow,
   fetchAdminResources,
   deleteAdminResource,
   fetchAdminUsers,
@@ -991,6 +1003,19 @@ const refreshing = ref(false)
 // Dashboard Stats
 const loadingStats = ref(false)
 const stats = ref<AdminStatsResponse | null>(null)
+const pushingIndexNow = ref(false)
+
+async function handlePushIndexNow() {
+  pushingIndexNow.value = true
+  try {
+    const res = await pushAdminIndexNow()
+    ElMessage.success(res.message || `已向 Bing / IndexNow 推送 ${res.submittedCount} 条 URL！`)
+  } catch (err: any) {
+    ElMessage.error(err.response?.data?.error || 'IndexNow 推送失败，请确认线上已部署最新代码')
+  } finally {
+    pushingIndexNow.value = false
+  }
+}
 
 // Analytics
 function getBeijingToday(): string {
@@ -1991,6 +2016,11 @@ function openExternal(url: string) {
 
 .loading-box {
   padding: 40px;
+}
+.header-actions-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
 
 /* Analytics Dashboard */

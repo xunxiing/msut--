@@ -271,6 +271,16 @@ async def create_resource(
     # LLM auto-tagging runs in the background so the create response
     # (and the whole event loop) is not blocked by the slow LLM call.
     background_tasks.add_task(_classify_resource_task, rid, title, description or "")
+    # Immediately notify Bing / IndexNow about the newly published resource
+    try:
+        from .indexnow import submit_indexnow_async
+        submit_indexnow_async([
+            f"https://web.msut.top/share/{slug}",
+            "https://web.msut.top/resources",
+            "https://web.msut.top/daily",
+        ])
+    except Exception:
+        pass
     return {
         "id": rid,
         "slug": slug,

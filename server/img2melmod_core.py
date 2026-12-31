@@ -334,6 +334,44 @@ def remove_background(
         for cx, cy in to_clear:
             pix[cx, cy] = (0, 0, 0, 0)
 
+    # Green-screen chroma fringe removal + edge despill (eliminates neon-green JPEG halos)
+    is_green = (bg >= 140 and (bg - max(br, bb)) >= 55)
+    if is_green:
+        for _ in range(2):
+            to_clear_g: list[tuple[int, int]] = []
+            for y in range(1, h - 1):
+                for x in range(1, w - 1):
+                    r, g, b, a = pix[x, y]
+                    if a == 0:
+                        continue
+                    if (
+                        pix[x - 1, y][3] == 0
+                        or pix[x + 1, y][3] == 0
+                        or pix[x, y - 1][3] == 0
+                        or pix[x, y + 1][3] == 0
+                    ):
+                        if g >= 90 and (g - max(r, b)) >= 26:
+                            to_clear_g.append((x, y))
+            if not to_clear_g:
+                break
+            for cx, cy in to_clear_g:
+                pix[cx, cy] = (0, 0, 0, 0)
+
+        # Despill remaining 1px green tint on silhouette boundary pixels
+        for y in range(1, h - 1):
+            for x in range(1, w - 1):
+                r, g, b, a = pix[x, y]
+                if a == 0:
+                    continue
+                if (
+                    pix[x - 1, y][3] == 0
+                    or pix[x + 1, y][3] == 0
+                    or pix[x, y - 1][3] == 0
+                    or pix[x, y + 1][3] == 0
+                ):
+                    if g > max(r, b) + 12:
+                        pix[x, y] = (r, max(r, b), b, a)
+
     return out
 
 
@@ -929,8 +967,39 @@ def apply_smart_hip_underfill(parts: dict[str, Image.Image]) -> None:
     parts["LowerBody"] = lb_im
 
 
+def _sample_interior_column_color(
+    pix: Any,
+    x: int,
+    edge_y: int,
+    step_y: int,
+    height: int,
+    fallback: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Walk inward from a silhouette boundary pixel, skipping 1-3px dark outline pixels
+    so joint bridges fill with actual skin/cloth color instead of extruding a grey/black border."""
+    best = pix[x, edge_y]
+    for d in range(1, 7):
+        sy = edge_y + step_y * d
+        if sy < 0 or sy >= height:
+            break
+        r, g, b, a = pix[x, sy]
+        if a <= 180:
+            break
+        best = (r, g, b, 255)
+        # Stop as soon as we pass a dark/neutral outline pixel (luma > 105) or reach depth 3+
+        luma = (r * 299 + g * 587 + b * 114) // 1000
+        if d >= 2 and luma > 105:
+            return (r, g, b, 255)
+    if best[3] > 180:
+        luma = (best[0] * 299 + best[1] * 587 + best[2] * 114) // 1000
+        if luma <= 95:
+            return fallback
+        return (best[0], best[1], best[2], 255)
+    return fallback
+
+
 def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
-    """Extend upper/lower limb joint faces across elbow, knee, and ankle gaps to eliminate visible seams."""
+    """Extend upper/lower limb joint faces across elbow, knee, and ankle gaps using interior tones."""
     pairs = [
         ("ArmF", "HandF", 0.08, 0.08),
         ("ArmB", "HandB", 0.08, 0.08),
@@ -944,10 +1013,17 @@ def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
         u_im = parts[upper_k]
         uw, uh = u_im.size
         u_pad = max(2, round(uh * u_ratio))
+        u_fallback = sample_median_color(u_im, 0, max(0, int(uh * 0.65)), uw, max(1, uh - 2), percentile=0.65)
         u_new = Image.new("RGBA", (uw, uh + u_pad), (0, 0, 0, 0))
         u_new.paste(u_im, (0, 0))
         upix = u_new.load()
         scan_lim = max(3, int(uh * 0.18))
+        # Find opaque horizontal span near bottom so outer 1px black side outlines stay crisp
+        u_xs = [
+            x for x in range(uw)
+            if any(upix[x, y][3] > 80 for y in range(max(0, uh - scan_lim), uh))
+        ]
+        u_xmin, u_xmax = (u_xs[0], u_xs[-1]) if u_xs else (0, uw - 1)
         for x in range(uw):
             lowest_y = -1
             for y in range(uh - 1, -1, -1):
@@ -955,9 +1031,14 @@ def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
                     lowest_y = y
                     break
             if lowest_y >= uh - scan_lim:
-                sample_y = max(0, lowest_y - 1) if upix[x, max(0, lowest_y - 1)][3] > 180 else lowest_y
-                col = upix[x, sample_y]
-                for y in range(lowest_y, uh + u_pad):
+                is_side_edge = (x == u_xmin or x == u_xmax) and (u_xmax - u_xmin >= 4)
+                if is_side_edge:
+                    col = upix[x, lowest_y]
+                else:
+                    col = _sample_interior_column_color(upix, x, lowest_y, -1, uh, u_fallback)
+                # Overwrite bottom-edge horizontal outline row too so no grey seam line splits the limb
+                start_fill = max(0, lowest_y - 1) if not is_side_edge else lowest_y
+                for y in range(start_fill, uh + u_pad):
                     upix[x, y] = (col[0], col[1], col[2], 255)
         parts[upper_k] = u_new
 
@@ -965,10 +1046,16 @@ def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
         l_im = parts[lower_k]
         lw, lh = l_im.size
         l_pad = max(1, round(lh * l_ratio))
+        l_fallback = sample_median_color(l_im, 0, min(lh - 1, 2), lw, max(2, int(lh * 0.35)), percentile=0.65)
         l_new = Image.new("RGBA", (lw, lh + l_pad), (0, 0, 0, 0))
         l_new.paste(l_im, (0, l_pad))
         lpix = l_new.load()
         scan_lim_l = max(3, int(lh * 0.18))
+        l_xs = [
+            x for x in range(lw)
+            if any(lpix[x, y][3] > 80 for y in range(l_pad, min(lh + l_pad, l_pad + scan_lim_l)))
+        ]
+        l_xmin, l_xmax = (l_xs[0], l_xs[-1]) if l_xs else (0, lw - 1)
         for x in range(lw):
             highest_y = -1
             for y in range(l_pad, lh + l_pad):
@@ -976,13 +1063,13 @@ def apply_limb_joint_bridge(parts: dict[str, Image.Image]) -> None:
                     highest_y = y
                     break
             if 0 <= highest_y <= l_pad + scan_lim_l:
-                sample_y = (
-                    min(lh + l_pad - 1, highest_y + 1)
-                    if lpix[x, min(lh + l_pad - 1, highest_y + 1)][3] > 180
-                    else highest_y
-                )
-                col = lpix[x, sample_y]
-                for y in range(0, highest_y + 1):
+                is_side_edge = (x == l_xmin or x == l_xmax) and (l_xmax - l_xmin >= 4)
+                if is_side_edge:
+                    col = lpix[x, highest_y]
+                else:
+                    col = _sample_interior_column_color(lpix, x, highest_y, +1, lh + l_pad, l_fallback)
+                end_fill = min(lh + l_pad - 1, highest_y + 1) if not is_side_edge else highest_y
+                for y in range(0, end_fill + 1):
                     lpix[x, y] = (col[0], col[1], col[2], 255)
         parts[lower_k] = l_new
 
@@ -1098,11 +1185,14 @@ def _draw_figure_on_canvas(
     top_y: int,
     ppm: float,
     global_ppu: float | None = None,
+    part_ppus: dict[str, float] | None = None,
 ) -> None:
     """Draw the assembled character in a clear spread-out 大-shape pose so all 4 limbs are unobstructed."""
     def _scale(name: str) -> Image.Image:
         im = parts[name]
-        if global_ppu and global_ppu > 0:
+        if part_ppus and name in part_ppus and part_ppus[name] > 0:
+            ppu = part_ppus[name]
+        elif global_ppu and global_ppu > 0:
             ppu = global_ppu
         else:
             ppu = im.height / TARGET_PHYS_HEIGHTS[name]
@@ -1117,11 +1207,13 @@ def _draw_figure_on_canvas(
     y_mb = y_ub + s["UpperBody"].height
     y_lb = y_mb + s["MiddleBody"].height
 
-    # Shoulder & hip anchor points for spread-out 大-pose
+    # Compute shoulder & hip anchor offsets from actual opaque torso width (not flared skirt padding)
+    ub_bb = s["UpperBody"].getchannel("A").getbbox()
+    ub_opaque_w = (ub_bb[2] - ub_bb[0]) if ub_bb else s["UpperBody"].width
     y_shoulder = y_ub + max(4, int(s["UpperBody"].height * 0.22))
-    sh_dx = max(6, int(s["UpperBody"].width * 0.44))
+    sh_dx = max(6, int(ub_opaque_w * 0.42))
     y_hip = y_lb + s["LowerBody"].height - max(2, int(s["LowerBody"].height * 0.14))
-    hip_dx = max(4, int(s["LowerBody"].width * 0.22))
+    hip_dx = max(4, int(min(s["LowerBody"].width, ub_opaque_w) * 0.26))
 
     def _draw_arm(arm_k: str, hand_k: str, root_x: float, root_y: float, angle_deg: float) -> None:
         arm_im = s[arm_k]
@@ -1176,6 +1268,7 @@ def render_previews_bytes(
     bone_parts: dict[str, Image.Image],
     icon_bytes: bytes,
     global_ppu: float | None = None,
+    part_ppus: dict[str, float] | None = None,
 ) -> tuple[bytes, bytes]:
     """Render assembled preview and 3-layer anatomy preview PNG bytes."""
 
@@ -1191,14 +1284,14 @@ def render_previews_bytes(
     icon_im = Image.open(io.BytesIO(icon_bytes)).resize((74, 64), Image.Resampling.NEAREST)
 
     c1 = _make_bg(520, 620)
-    _draw_figure_on_canvas(c1, parts, cx=260, top_y=95, ppm=240.0, global_ppu=global_ppu)
+    _draw_figure_on_canvas(c1, parts, cx=260, top_y=95, ppm=240.0, global_ppu=global_ppu, part_ppus=part_ppus)
     c1.paste(icon_im, (16, 16), icon_im)
     prev_bytes = _png_bytes(c1.convert("RGB"))
 
     c2 = _make_bg(920, 620)
-    _draw_figure_on_canvas(c2, parts, cx=175, top_y=105, ppm=215.0, global_ppu=global_ppu)
-    _draw_figure_on_canvas(c2, flesh_parts, cx=460, top_y=105, ppm=215.0, global_ppu=global_ppu)
-    _draw_figure_on_canvas(c2, bone_parts, cx=745, top_y=105, ppm=215.0, global_ppu=global_ppu)
+    _draw_figure_on_canvas(c2, parts, cx=175, top_y=105, ppm=215.0, global_ppu=global_ppu, part_ppus=part_ppus)
+    _draw_figure_on_canvas(c2, flesh_parts, cx=460, top_y=105, ppm=215.0, global_ppu=global_ppu, part_ppus=part_ppus)
+    _draw_figure_on_canvas(c2, bone_parts, cx=745, top_y=105, ppm=215.0, global_ppu=global_ppu, part_ppus=part_ppus)
     c2.paste(icon_im, (16, 16), icon_im)
     anat_bytes = _png_bytes(c2.convert("RGB"))
 
@@ -1217,6 +1310,7 @@ def build_melmod_bytes(
     bone_parts: dict[str, Image.Image] | None = None,
     blood_color: tuple[float, float, float, float] = (0.85, 0.12, 0.12, 1.0),
     global_ppu: float | None = None,
+    part_ppus: dict[str, float] | None = None,
 ) -> bytes:
     """Build a valid Melon Playground convertVersion: 2 .melmod JSON payload as UTF-8 bytes."""
     safe_uid_base = "".join(c if c.isalnum() or c == "_" else "_" for c in name.lower().replace(" ", "_")).strip("_") or "skin"
@@ -1230,7 +1324,10 @@ def build_melmod_bytes(
     for name_key in LIVING_PART_NAMES:
         img = parts[name_key]
         raw_png = _png_bytes(img)
-        if global_ppu and global_ppu > 0:
+        if part_ppus and name_key in part_ppus and part_ppus[name_key] > 0:
+            ppu = round(part_ppus[name_key], 1)
+            phys_h = img.height / ppu
+        elif global_ppu and global_ppu > 0:
             ppu = round(global_ppu, 1)
             phys_h = img.height / ppu
         else:
@@ -1476,6 +1573,70 @@ def convert_image_bytes(
         apply_smart_hip_underfill(final_parts)
     apply_limb_joint_bridge(final_parts)
 
+    # Center torso chain horizontally around UpperBody's opaque chest/neck axis so flared dresses
+    # or capes never shift Head, Arms, or Legs off the character's actual spine in Unity.
+    ub_bb = final_parts["UpperBody"].getchannel("A").getbbox()
+    if ub_bb:
+        ub_w = final_parts["UpperBody"].width
+        ub_cx = (ub_bb[0] + ub_bb[2]) / 2.0
+        spine_shift = round(ub_cx - ub_w / 2.0)
+        if abs(spine_shift) >= 2:
+            pad_x = abs(spine_shift) * 2
+            paste_x = 0 if spine_shift > 0 else pad_x
+            for tk in ("UpperBody", "MiddleBody", "LowerBody"):
+                t_im = final_parts[tk]
+                t_pad = Image.new("RGBA", (t_im.width + pad_x, t_im.height), (0, 0, 0, 0))
+                t_pad.paste(t_im, (paste_x, 0))
+                final_parts[tk] = t_pad
+
+    # Add 2px vertical seam bleed on torso cut boundaries so Unity ragdoll bending never opens hairline cracks
+    def _extend_vertical_edge(im: Image.Image, top_px: int = 0, bot_px: int = 0) -> Image.Image:
+        if top_px <= 0 and bot_px <= 0:
+            return im
+        nw, nh = im.width, im.height + top_px + bot_px
+        out = Image.new("RGBA", (nw, nh), (0, 0, 0, 0))
+        out.paste(im, (0, top_px))
+        pix = out.load()
+        if top_px > 0:
+            for x in range(nw):
+                c = pix[x, top_px]
+                if c[3] > 80:
+                    for y in range(0, top_px):
+                        pix[x, y] = (c[0], c[1], c[2], 255)
+        if bot_px > 0:
+            src_y = top_px + im.height - 1
+            for x in range(nw):
+                c = pix[x, src_y]
+                if c[3] > 80:
+                    for y in range(src_y + 1, nh):
+                        pix[x, y] = (c[0], c[1], c[2], 255)
+        return out
+
+    final_parts["UpperBody"] = _extend_vertical_edge(final_parts["UpperBody"], top_px=0, bot_px=1)
+    final_parts["MiddleBody"] = _extend_vertical_edge(final_parts["MiddleBody"], top_px=1, bot_px=1)
+    final_parts["LowerBody"] = _extend_vertical_edge(final_parts["LowerBody"], top_px=1, bot_px=0)
+
+    # Compute per-part PPU map: default to unified global_ppu, but guarantee Torso chain
+    # fills Melon Playground's actual ~0.55m torso bone span (no gap and no heavy overlap),
+    # and guarantee upper limbs fill >= 0.255m.
+    part_ppus: dict[str, float] = {k: global_ppu for k in LIVING_PART_NAMES}
+    torso_total_px = (
+        final_parts["UpperBody"].height
+        + final_parts["MiddleBody"].height
+        + final_parts["LowerBody"].height
+    )
+    if torso_total_px / global_ppu < 0.550:
+        torso_ppu = torso_total_px / 0.555
+        for tk in ("UpperBody", "MiddleBody", "LowerBody"):
+            part_ppus[tk] = torso_ppu
+
+    for upper_k, lower_k in (("ArmF", "HandF"), ("ArmB", "HandB"), ("LegF", "LowerLegF"), ("LegB", "LowerLegB")):
+        uh_m = final_parts[upper_k].height / global_ppu
+        if uh_m < 0.255:
+            limb_ppu = final_parts[upper_k].height / 0.260
+            part_ppus[upper_k] = limb_ppu
+            part_ppus[lower_k] = min(part_ppus[lower_k], limb_ppu)
+
     # Compensate Melon Playground's built-in forward ankle offset (+0.03m) on BOTH FootF and FootB
     # so both feet land at their exact original horizontal position under LowerLegF / LowerLegB.
     unity_ankle_dx = 0.03 * global_ppu
@@ -1505,6 +1666,7 @@ def convert_image_bytes(
         bone_parts=bone_parts,
         blood_color=blood_color,
         global_ppu=global_ppu,
+        part_ppus=part_ppus,
     )
 
     result: dict[str, Any] = {
@@ -1517,7 +1679,7 @@ def convert_image_bytes(
 
     if include_previews:
         prev_bytes, anat_bytes = render_previews_bytes(
-            final_parts, flesh_parts, bone_parts, icon_bytes, global_ppu=global_ppu
+            final_parts, flesh_parts, bone_parts, icon_bytes, global_ppu=global_ppu, part_ppus=part_ppus
         )
         result["preview_bytes"] = prev_bytes
         result["anatomy_bytes"] = anat_bytes
